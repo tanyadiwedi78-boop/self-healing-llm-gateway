@@ -47,12 +47,12 @@ class Settings(BaseSettings):
 
 
     # ---------- Request limits (guardrails) ----------
-    max_messages: int = 50              # most messages allowed in one request
-    max_request_chars: int = 50_000     # most total characters allowed in one request
+    max_messages: int = 50              
+    max_request_chars: int = 50_000    
 
     # ---------- Safety switches ----------
-    enable_docs: bool = True            # /docs page; must be False in production
-    enable_chaos: bool = False          # chaos switch; must be False in production
+    enable_docs: bool = True            # /docs page
+    enable_chaos: bool = False          # chaos switch
 
 
     
@@ -103,6 +103,8 @@ class Settings(BaseSettings):
         default=1,
         description="Number of probe calls allowed while half-open",
     )
+
+    
 
     max_output_tokens: int = Field(
         default=1024,

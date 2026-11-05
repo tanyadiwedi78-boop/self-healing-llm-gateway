@@ -122,3 +122,63 @@ class InvalidMetadataError(GatewayError):
     error_type = "invalid_metadata"
 
 
+class RequestTooLargeError(GatewayError):
+    http_status = 413
+    error_type = "request_too_large"
+
+
+class InvalidRequestError(GatewayError):
+    http_status = 400
+    error_type = "invalid_request"
+
+
+class ProviderQuotaError(ProviderError):
+    # no credits left: billing problem, not a short rate limit
+    error_type = "quota_exceeded"
+    retryable = False
+
+
+class ContentFilterError(ProviderError):
+    http_status = 400
+    error_type = "content_filter"
+    retryable = False
+    counts_against_provider = False
+    public_message = "The request was blocked by the model provider's content policy."
+
+
+class BadRequestError(ProviderError):
+    http_status = 400
+    error_type = "bad_request"
+    retryable = False
+    counts_against_provider = False
+    public_message = "The model provider rejected the request."
+
+
+# ---------- Gateway Errors ----------
+
+class CircuitOpenError(GatewayError):
+    # breaker is open, so the provider was not called
+    http_status = 503
+    error_type = "circuit_open"
+    retryable = True
+
+
+class AllProvidersFailedError(GatewayError):
+    http_status = 503
+    error_type = "all_providers_failed"
+
+    def __init__(self, message="", *, attempts=None):
+        super().__init__(message)
+        self.attempts = attempts or []   # like ["groq:rate_limit", "gemini:timeout"]
+
+
+class MissingMetadataError(GatewayError):
+    http_status = 400
+    error_type = "missing_metadata"
+
+
+class InvalidMetadataError(GatewayError):
+    http_status = 400
+    error_type = "invalid_metadata"
+
+

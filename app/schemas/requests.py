@@ -16,7 +16,7 @@ class ChatRequest(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    model: str | None = No
+    model: str | None = None
 
     messages: list[Message] = Field(min_length=1)
 

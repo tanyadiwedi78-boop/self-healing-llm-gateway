@@ -1,21 +1,24 @@
 from fastapi import APIRouter
-from app.core.config import settings
+from fastapi.responses import JSONResponse
 
-router = APIRouter(tags=["Health"])
+from app.providers.registry import get_enabled_providers
+
+router = APIRouter(tags=["health"])
+
 
 @router.get("/health")
-async def health_check():
-    return {
-        "status": "healthy",
-        "app_name": settings.app_name,
-        "version": settings.app_version,
-        "environment": settings.environment
-    }
+async def health():
+    # process is alive
+    return {"status": "ok"}
 
-@router.get("/ready")
-async def readiness_check():
-    # Will incorporate Redis and upstream connectivity checks in subsequent phases
-    return {
-        "status": "ready",
-        "providers_configured": ["gemini", "groq"]
-    }
+
+@router.get("/health/ready")
+async def ready():
+    # ready only if at least one provider can answer
+    enabled = get_enabled_providers()
+    if not enabled:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "not_ready", "reason": "no enabled provider"},
+        )
+    return {"status": "ready", "enabled_providers": len(enabled)}

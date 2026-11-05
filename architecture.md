@@ -122,3 +122,8 @@ Circuit Breaker & Fallback Engine
 
 
 
+## Providers:
+1. Gemini_api_key = "put_here_your_own_key"
+2. Gemini_model = "gemini/gemini-3.1-flash-lite"
+3. Groq_api_key = "put_here_your_own_api_key"
+4. Groq_model = "groq/qwen/qwen3.8-27b"

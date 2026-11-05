@@ -21,22 +21,31 @@ def get_providers() -> list[Provider]:
 
         has_key = bool(api_key.get_secret_value())
         has_model = bool(model.strip())
-        enabled = has_key and has_model
 
         if not has_key:
             logger.warning(f"provider_disabled name={name} reason=missing_api_key")
         elif not has_model:
             logger.warning(f"provider_disabled name={name} reason=missing_model")
         
-        if settings.enable_mock_provider:
+        else:
                 providers.append(
                     Provider(
-                        name="mock",
-                        model="mock/default",
-                        api_key=SecretStr("mock"),
+                        name="name",
+                        model=model,
+                        api_key=api_key,
                         timeout_seconds=settings.provider_timeout_seconds,
                     )
                 )
+
+        if settings.enable_mock_provider:
+            providers.append(
+                Provider(
+                    name = "mock",
+                    model = "mock/default",
+                    api_key = SecretStr("mock"),
+                    timeout_seconds = settings.provider_timeout_seconds,
+                )
+            )
         
     return providers
 
