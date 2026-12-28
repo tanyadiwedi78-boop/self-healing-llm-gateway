@@ -2,6 +2,11 @@
 
 The point of these tests is the property the gateway depends on: state a second
 worker sees, and a window that forgets old samples by itself.
+
+Each test runs its whole body inside one coroutine. A FakeRedis client binds its
+connection to the event loop that first uses it, so a second asyncio.run against
+the same client raises "bound to a different event loop" before any assertion is
+reached. One loop per test keeps that out of the way of what is being tested.
 """
 
 import asyncio
@@ -36,10 +41,12 @@ def redis_store():
 
 @pytest.mark.parametrize("make_store", [memory_store, redis_store])
 def test_a_sample_lands_in_the_window(make_store):
-    store = make_store()
-    asyncio.run(store.record("gemini", Sample(ts_ms=now_ms(), ok=True, latency_ms=120.0)))
+    async def scenario():
+        store = make_store()
+        await store.record("gemini", Sample(ts_ms=now_ms(), ok=True, latency_ms=120.0))
+        return await store.snapshot("gemini")
 
-    snapshot = asyncio.run(store.snapshot("gemini"))
+    snapshot = asyncio.run(scenario())
 
     assert snapshot.samples == 1
     assert snapshot.errors == 0
@@ -48,25 +55,26 @@ def test_a_sample_lands_in_the_window(make_store):
 
 @pytest.mark.parametrize("make_store", [memory_store, redis_store])
 def test_an_old_sample_falls_out_of_the_window(make_store):
-    store = make_store()
-    old = now_ms() - 61_000
-    asyncio.run(store.record("gemini", Sample(ts_ms=old, ok=False, latency_ms=10.0, error_type="timeout")))
+    async def scenario():
+        store = make_store()
+        old = now_ms() - 61_000
+        await store.record("gemini", Sample(ts_ms=old, ok=False, latency_ms=10.0, error_type="timeout"))
+        return await store.snapshot("gemini")
 
-    snapshot = asyncio.run(store.snapshot("gemini"))
+    snapshot = asyncio.run(scenario())
 
     assert snapshot.samples == 0
 
 
 @pytest.mark.parametrize("make_store", [memory_store, redis_store])
 def test_errors_are_counted_by_type(make_store):
-    store = make_store()
-
-    async def record_both():
+    async def scenario():
+        store = make_store()
         await store.record("gemini", Sample(ts_ms=now_ms(), ok=False, latency_ms=10.0, error_type="timeout"))
         await store.record("gemini", Sample(ts_ms=now_ms(), ok=False, latency_ms=10.0, error_type="rate_limit"))
+        return await store.snapshot("gemini")
 
-    asyncio.run(record_both())
-    snapshot = asyncio.run(store.snapshot("gemini"))
+    snapshot = asyncio.run(scenario())
 
     assert snapshot.error_counts == {"timeout": 1, "rate_limit": 1}
     assert snapshot.error_rate == 1.0
@@ -74,55 +82,65 @@ def test_errors_are_counted_by_type(make_store):
 
 @pytest.mark.parametrize("make_store", [memory_store, redis_store])
 def test_a_closed_breaker_allows_traffic(make_store):
-    store = make_store()
+    async def scenario():
+        store = make_store()
+        return await store.breaker_acquire("gemini"), await store.breaker_state("gemini")
 
-    assert asyncio.run(store.breaker_acquire("gemini")) is True
-    assert asyncio.run(store.breaker_state("gemini")) == "closed"
+    allowed, state = asyncio.run(scenario())
+
+    assert allowed is True
+    assert state == "closed"
 
 
 @pytest.mark.parametrize("make_store", [memory_store, redis_store])
 def test_the_breaker_opens_and_then_refuses_traffic(make_store):
-    store = make_store()
-    asyncio.run(store.breaker_record("gemini", ok=False, trip_needed=True))
+    async def scenario():
+        store = make_store()
+        await store.breaker_record("gemini", ok=False, trip_needed=True)
+        return await store.breaker_state("gemini"), await store.breaker_acquire("gemini")
 
-    assert asyncio.run(store.breaker_state("gemini")) == "open"
-    assert asyncio.run(store.breaker_acquire("gemini")) is False
+    state, allowed = asyncio.run(scenario())
+
+    assert state == "open"
+    assert allowed is False
 
 
 def test_a_second_worker_sees_the_same_open_breaker():
     # This is the property memory state cannot give, and the reason Redis is here.
-    client = FakeRedis(decode_responses=True)
-    first = RedisHealthStore(client)
-    second = RedisHealthStore(client)
+    async def scenario():
+        client = FakeRedis(decode_responses=True)
+        first = RedisHealthStore(client)
+        second = RedisHealthStore(client)
+        await first.breaker_record("gemini", ok=False, trip_needed=True)
+        return await second.breaker_state("gemini"), await second.breaker_acquire("gemini")
 
-    asyncio.run(first.breaker_record("gemini", ok=False, trip_needed=True))
+    state, allowed = asyncio.run(scenario())
 
-    assert asyncio.run(second.breaker_state("gemini")) == "open"
-    assert asyncio.run(second.breaker_acquire("gemini")) is False
+    assert state == "open"
+    assert allowed is False
 
 
 def test_a_restarted_process_still_sees_an_open_breaker():
-    client = FakeRedis(decode_responses=True)
+    async def scenario():
+        client = FakeRedis(decode_responses=True)
+        await RedisHealthStore(client).breaker_record("gemini", ok=False, trip_needed=True)
+        # A new store on the same Redis is what a restarted worker looks like.
+        return await RedisHealthStore(client).breaker_state("gemini")
 
-    asyncio.run(RedisHealthStore(client).breaker_record("gemini", ok=False, trip_needed=True))
-
-    # A new store on the same Redis is what a restarted worker looks like.
-    assert asyncio.run(RedisHealthStore(client).breaker_state("gemini")) == "open"
+    assert asyncio.run(scenario()) == "open"
 
 
 def test_two_workers_cannot_both_take_the_single_probe():
-    client = FakeRedis(decode_responses=True)
-    first = RedisHealthStore(client)
-    second = RedisHealthStore(client)
+    async def scenario():
+        client = FakeRedis(decode_responses=True)
+        first = RedisHealthStore(client)
+        second = RedisHealthStore(client)
+        await first.breaker_record("gemini", ok=False, trip_needed=True)
+        # Zero cooldown, so the probe is available immediately.
+        await client.hset(breaker_key("gemini"), "cooldown_ms", 0)
+        return [await first.breaker_acquire("gemini"), await second.breaker_acquire("gemini")]
 
-    asyncio.run(first.breaker_record("gemini", ok=False, trip_needed=True))
-    # Zero cooldown, so the probe is available immediately.
-    asyncio.run(client.hset(breaker_key("gemini"), "cooldown_ms", 0))
-
-    first_allowed = asyncio.run(first.breaker_acquire("gemini"))
-    second_allowed = asyncio.run(second.breaker_acquire("gemini"))
-
-    assert [first_allowed, second_allowed] == [True, False]
+    assert asyncio.run(scenario()) == [True, False]
 
 
 def test_an_unreachable_redis_falls_back_to_the_memory_store(monkeypatch):
