@@ -1,0 +1,10 @@
+{
+  "43211973661b13e764a39146510305c0595c4052ae5399211bce460549385424": {
+    "tenant_id": "demo-b",
+    "tier": "enterprise"
+  },
+  "cde4a22ce238f421cbb4f69bc0fcd316dc2bc1f9efb5735a930a554ad8ea8c7d": {
+    "tenant_id": "demo-a",
+    "tier": "standard"
+  }
+}

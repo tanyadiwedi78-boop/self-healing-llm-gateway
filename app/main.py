@@ -1,0 +1,83 @@
+"""The application object.
+
+Run it with: uvicorn app.main:app --reload
+
+Everything this file does is wiring. The decisions live in the modules it
+includes: routing in app/routers, provider choice and fallback in
+app/services/gateway_service.py, provider calls in app/providers.
+"""
+
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from app.core.config import get_settings
+from app.core.exceptions import GatewayError
+from app.core.logging import setup_logging
+from app.middleware.request_id import RequestIdMiddleware
+from app.providers.registry import check_providers_ready, get_enabled_providers
+from app.routers import chat, health
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    setup_logging()
+    logger.info(
+        f"gateway_starting name={settings.app_name} version={settings.app_version} "
+        f"environment={settings.environment}"
+    )
+    try:
+        check_providers_ready()
+    except RuntimeError as error:
+        # Start anyway, so /health/ready can explain why no request can be served.
+        # A gateway that refuses to boot on a missing key is harder to diagnose
+        # than one that boots and reports the reason.
+        logger.warning(f"gateway_starting_without_providers reason={error}")
+    yield
+    logger.info("gateway_stopping")
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+
+    app = FastAPI(
+        title=settings.app_name,
+        version=settings.app_version,
+        description="One service every model call goes through: provider choice, "
+        "health, fallback, and per tenant cost.",
+        docs_url="/docs" if settings.enable_docs else None,
+        redoc_url=None,
+        openapi_url="/openapi.json" if settings.enable_docs else None,
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(RequestIdMiddleware)
+
+    @app.exception_handler(GatewayError)
+    async def handle_gateway_error(request: Request, error: GatewayError) -> JSONResponse:
+        # The one place our error classes become an OpenAI style body.
+        # Without this, every GatewayError would surface as a plain 500.
+        response = JSONResponse(status_code=error.http_status, content=error.to_dict())
+        response.headers["X-Request-Id"] = getattr(request.state, "request_id", "-")
+        return response
+
+    app.include_router(chat.router)
+    app.include_router(health.router)
+
+    @app.get("/", tags=["health"])
+    async def root():
+        return {
+            "service": settings.app_name,
+            "version": settings.app_version,
+            "enabled_providers": len(get_enabled_providers()),
+        }
+
+    return app
+
+
+app = create_app()
