@@ -205,7 +205,27 @@ Keys are scoped to the tenant, so two tenants using the same key do not collide.
 
 ## 10. A tenant over budget
 
-**Not built.** Cost per request is calculated from `pricing.json` and returned in `gateway_metadata.cost_usd`, but it is not stored, aggregated or enforced. A tenant cannot be stopped today; there is no admission check and no budget error.
+**What an application sees without a gateway:** the bill arrives at the end of the month, and the only control is a human noticing.
+
+**What the gateway does:** every answered request adds its real cost to the tenant's spend for the current period, and the budget is checked before the next request is sent. Over budget answers `429 budget_exceeded` and costs no provider call. A tenant with no budget in `tenants.json` is never refused, and one tenant running out does not affect another.
+
+**Reproduce:** put a budget in `tenants.json`:
+
+```
+"<hash>": {"tenant_id": "demo-a", "tier": "standard", "budget_usd": 0.01}
+```
+
+Send requests until the spend passes it. The response turns into:
+
+```
+{"error": {"type": "budget_exceeded", "message": "Tenant demo-a has used its budget of 0.01 USD for this period."}}
+```
+
+and `gateway_budget_refusals_total{tenant="demo-a"}` starts counting.
+
+One request can overshoot the budget by its own cost. That is deliberate: a reservation would need a guess at the completion length, and a wrong guess either refuses work that fits or lets work through that does not. Checked before, charged after, one request of slack.
+
+**Proved by:** `tests/unit/test_budgets.py`.
 
 ---
 
@@ -282,7 +302,27 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions -H "Authorization: Bearer
 
 ---
 
-## 15. What the metrics show
+## 15. Breaking a provider on purpose
+
+**What an application sees:** nothing different, because this is a control you use, not a failure you receive.
+
+**What the gateway does:** `POST /chaos/inject` sets a rule on one provider: an error type, a latency, or a share of calls to fail. The rule is applied in `providers/caller.py`, the single boundary every provider call passes through, so it behaves identically for the mock and for a real provider. Injected latency respects the time the attempt was given, so a slow provider under chaos is a timeout, not an answer that arrives late.
+
+It is behind `ENABLE_CHAOS` and the admin key. A public endpoint that can make every provider fail is a denial of service with a friendly name.
+
+```
+curl -X POST localhost:8000/chaos/inject -H "Authorization: Bearer $ADMIN" \
+  -H "Content-Type: application/json" -d '{"provider": "gemini", "error": "server_error"}'
+curl -X POST localhost:8000/chaos/reset -H "Authorization: Bearer $ADMIN"
+```
+
+**The run this repo publishes** uses it: `scripts/chaos_run.py` drives the phases (healthy, one provider broken, every provider broken, recovery) and prints the table in the README. That run found one real defect: the queue's admission check was a `WATCH` retry loop, and twelve concurrent pushers exhausted its retries and were told the queue was full when it was only busy. Admission is now one atomic `INCR`, reconciled against the list at startup, with a concurrency test that fires 30 pushes at a limit of 10.
+
+**Proved by:** `tests/unit/test_chaos.py`, `tests/unit/test_queue.py::test_concurrent_pushes_never_lose_a_job_or_exceed_the_limit`.
+
+---
+
+## 16. What the metrics show
 
 `GET /metrics` carries one series per fact a chaos run needs: `gateway_requests_total{provider, request_class, status}`, `gateway_errors_total{provider, error_type}`, `gateway_fallbacks_total{request_class}`, `gateway_breaker_opens_total{provider}`, `gateway_breaker_state{provider}` (0 closed, 1 half open, 2 open), `gateway_latency_ms{provider, request_class}` as a histogram, `gateway_cost_usd_total{tenant, feature}`, `gateway_queue_depth`, `gateway_queue_enqueued_total`, `gateway_queue_drained_total`, `gateway_queue_dropped_total{reason}`, and `gateway_idempotent_replays_total`.
 

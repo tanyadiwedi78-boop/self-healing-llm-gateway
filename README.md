@@ -65,18 +65,42 @@ Every row says what the gateway does today and which test proves it. A row that 
 | An unfunded provider is in the chain | A 402 or quota error is classified as unfunded: never retried, never counted against the provider's health, and it skips to the next provider instead of ending the request. | `tests/unit/test_chat_router.py::test_an_unfunded_provider_is_skipped_and_the_chain_continues` |
 | A retry after a write | A request with an `Idempotency-Key` claims the key before anything is sent. A repeat returns the stored answer with `X-Idempotency-Replay: true` and never reaches a provider, so a retry cannot repeat a side effect. | `tests/unit/test_idempotency.py::test_the_same_key_twice_makes_one_provider_call` |
 | A duplicate idempotency key | The same key with a different body is a `422 idempotency_key_reused`, not a replay of an answer to a different question. A duplicate while the first is still running gets `409`. Keys are scoped per tenant, so two tenants cannot collide. | `tests/unit/test_idempotency.py` |
-| A tenant over budget | **Not built.** Cost is calculated per response and returned, but never stored, aggregated or enforced. | none yet |
+| A tenant over budget | Cost is added to the tenant's spend after every answered request, and the budget is checked before the next one is sent. Over budget answers `429 budget_exceeded` with no provider call, and one tenant running out does not touch another. | `tests/unit/test_budgets.py` |
 | Deferrable work during an outage | Interactive callers get a `503` at once. Deferrable work is accepted with `202` and a request id, waits on a bounded queue, and is served when a provider returns; the caller collects it from `GET /v1/requests/{id}`. | `tests/unit/test_queue.py::test_queued_work_is_served_when_a_provider_returns` |
 | The queue is full | A full queue refuses with `503 queue_full` instead of growing. Work older than `QUEUE_MAX_AGE_SECONDS` is dropped with a reason and answers `410`, never served late. | `tests/unit/test_queue.py::test_a_full_queue_refuses_instead_of_growing`, `::test_work_that_waited_too_long_is_dropped_with_a_reason` |
+| Breaking a provider on purpose | `POST /chaos/inject` makes a named provider fail, answer slowly, or fail a share of calls, at the one boundary every provider call passes through. It needs `ENABLE_CHAOS=true` and the admin key, and the injected latency respects the request deadline like a real slow provider. | `tests/unit/test_chaos.py` |
 | Many users at once | 150 requests in flight together, one provider failing every one: every request answers, every counter adds up exactly, and no request is lost or double counted. | `tests/unit/test_load.py` |
 
-## Chaos run table
+## Chaos run
 
-<!-- Filled in when the chaos endpoint exists (step 8). Do not fill this by hand from a demo. -->
+Measured, not described. Every number below comes from one run of `scripts/chaos_run.py` against a real Redis, on 2026-12-28, at commit 4dae221 plus the queue fix above it. Two providers, both on the mock, named `gemini` and `openrouter` so the routing and fallback order are the production ones. Per phase: 120 requests at 12 concurrent, request deadline 3 s, retries 2, health window minimum 10 samples, error rate threshold 0.30, breaker cooldown 5 s, half open successes 2. Cost is the mock priced at the real providers' published rates.
 
-| Run | Providers | Injected failure | Result | Availability |
-|---|---|---|---|---|
-| | | | | |
+| Run | Providers | Injected failure | What the caller saw | Availability | p50 | p95 |
+|---|---|---|---|---|---|---|
+| 1 | both healthy | none | 120 answered by gemini | 100% | 18 ms | 38 ms |
+| 2 | gemini broken, openrouter healthy | `server_error` on gemini | 120 answered, all 120 fell back to openrouter | 100% | 26 ms | 126 ms |
+| 3 | every provider broken, interactive | `server_error` on both | 120 refused, `503 all_providers_failed` | 0% | 28 ms | 124 ms |
+| 4 | every provider broken, deferrable | `server_error` on both | 30 accepted, `202` with a request id, queued | n/a, accepted | 16 ms | 17 ms |
+| 5 | every provider broken, then reset | none after reset | 109 answered, 11 refused while the breaker cooldown ran | 91% | 22 ms | 27 ms |
+| 6 | recovered | none | 120 answered by gemini | 100% | 16 ms | 19 ms |
+
+What the run says, in order:
+
+- **A single provider outage is invisible to the caller.** Run 2 answered every request, with 120 fallbacks recorded in `/metrics` and throughput down from 561 to 253 rps. The cost is latency, not errors: p95 went from 38 ms to 126 ms because each request still paid the broken provider's failure first, until the breaker opened.
+- **A total outage is honest.** Run 3 refused all 120 in about 28 ms at p50, rather than making 120 callers wait for a timeout.
+- **Deferrable work survives it.** Run 4 queued all 30 requests instead of refusing them, and they were served when a provider returned.
+- **Recovery is not instant, and the table shows it.** Run 5 starts the moment the fault is cleared, so its first requests still meet open breakers. 11 of 120 were refused before the cooldown expired and the probes closed the breaker: 4.29 s from reset to the first 200.
+- **After that it is back to baseline.** Run 6 is within a millisecond of run 1.
+
+The run found a real defect and it is fixed in the same branch: the queue's admission check used a `WATCH` loop, and under 12 concurrent pushers it exhausted its retries and told callers the queue was full when it was only busy. 10 of the 30 deferrable requests in the first version of this run were refused for that reason. Admission is now one atomic `INCR` with a counter reconciled against the list at startup, and `tests/unit/test_queue.py` fires 30 concurrent pushes at a limit of 10 and asserts exactly 10 get in.
+
+Reproduce it:
+
+```
+ENABLE_CHAOS=true ENABLE_MOCK_PROVIDER=true GATEWAY_API_KEY=<admin> \
+  uvicorn demo_app:app --app-dir scripts --port 8000
+python scripts/chaos_run.py --tenant-key <from add_tenant> --admin-key <admin>
+```
 
 ## Running it
 
@@ -101,9 +125,9 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions \
 
 ## Status
 
-Built and tested: request path, tenant auth, metadata, deadlines, retries with backoff and jitter, provider fallback, per class routing, Redis health window, circuit breaker with half open probes and stated recovery, idempotency keys, the deferrable queue with result collection, Prometheus metrics, per provider pricing, and a concurrent load test.
+Built and tested: request path, tenant auth, metadata, deadlines, retries with backoff and jitter, provider fallback, per class routing, Redis health window, circuit breaker with half open probes and stated recovery, idempotency keys, the deferrable queue with result collection, per tenant budgets, Prometheus metrics, per provider pricing, and a concurrent load test.
 
-Next, in order: per tenant budgets, the chaos endpoint and streaming fallback, then the demo recording.
+Next, in order: streaming with mid-stream fallback, then the demo recording. The chaos run is done and its measured numbers are above.
 
 ## Known trade-offs
 
