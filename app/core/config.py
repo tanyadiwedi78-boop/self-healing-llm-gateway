@@ -146,6 +146,30 @@ class Settings(BaseSettings):
         description="Upper limit for max_tokens on every request (protects cost)",
     )
 
+    # ---------- Idempotency ----------
+    idempotency_ttl_seconds: int = Field(
+        default=86_400,
+        description="How long a finished response stays replayable for its key",
+    )
+    idempotency_in_flight_ttl_seconds: int = Field(
+        default=120,
+        description="How long one request may hold a key before the claim expires, "
+        "so a crashed request cannot block that key forever",
+    )
+
+    # ---------- Deferrable queue ----------
+    queue_enabled: bool = Field(
+        default=True,
+        description="Move deferrable work to the queue when every provider is down",
+    )
+    queue_max_depth: int = Field(default=1000)
+    queue_max_age_seconds: int = Field(
+        default=900,
+        description="Work older than this is dropped with a reason instead of served late",
+    )
+    queue_poll_seconds: float = Field(default=1.0)
+    queue_result_ttl_seconds: int = Field(default=3600)
+
     # ---------- Retry ----------
     max_retries: int = Field(
         default=2,

@@ -1,12 +1,25 @@
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends
+from fastapi.responses import JSONResponse
 
+from app.core.auth import TenantContext, get_tenant
 from app.core.config import get_settings
-from app.core.exceptions import InvalidRequestError, RequestTooLargeError
+from app.core.exceptions import (
+    AllProvidersFailedError,
+    GatewayError,
+    IdempotencyConflictError,
+    IdempotencyKeyReusedError,
+    InvalidRequestError,
+    NotFoundError,
+    QueueFullError,
+    RequestTooLargeError,
+)
 from app.middleware.auth import get_metadata
+from app.observability import metrics
+from app.queue import deferrable
 from app.schemas.metadata import RequestMetadata
 from app.schemas.requests import ChatRequest
-from app.schemas.responses import ChatCompletionResponse
 from app.services.gateway_service import handle_chat
+from app.storage import idempotency
 
 router = APIRouter(prefix="/v1")
 
@@ -22,18 +35,97 @@ def check_size(body):
         raise RequestTooLargeError(f"Request too large (max {settings.max_request_chars} characters).")
 
 
-@router.post("/chat/completions", response_model=ChatCompletionResponse)
+async def run_request(body, meta):
+    """Answer one request. Returns (status, payload, headers)."""
+    if body.stream:
+        raise InvalidRequestError("Streaming is not supported yet.")
+
+    try:
+        result = await handle_chat(body, meta)
+    except AllProvidersFailedError:
+        # Interactive callers get the failure now. Deferrable work can wait for
+        # a provider to come back, so it goes on the queue instead of being lost.
+        if meta.request_class != "deferrable":
+            raise
+        if not get_settings().queue_enabled:
+            raise
+
+        job = deferrable.build_job(body, meta)
+        accepted = await deferrable.get_store().push(job)
+        if not accepted:
+            raise QueueFullError("The deferrable queue is full. Try again later.")
+
+        metrics.record_queue_enqueued()
+        depth = await deferrable.get_store().depth()
+        metrics.set_queue_depth(depth)
+        return 202, {"status": "queued", "request_id": meta.request_id, "queue_depth": depth}, {}
+
+    payload = result.model_dump(mode="json")
+    return 200, payload, {"X-Gateway-Provider": result.gateway_metadata.provider}
+
+
+async def with_idempotency(body, meta):
+    store = idempotency.get_store()
+    body_fingerprint = idempotency.fingerprint(body)
+    claim = await store.claim(meta.tenant_id, meta.idempotency_key, body_fingerprint)
+
+    if claim.state == "conflict":
+        raise IdempotencyConflictError(
+            "A request with this Idempotency-Key is still in flight."
+        )
+
+    if claim.state == "mismatch":
+        raise IdempotencyKeyReusedError(
+            "This Idempotency-Key was used with a different request body."
+        )
+
+    if claim.state == "replay":
+        metrics.record_idempotent_replay()
+        headers = {"X-Idempotency-Replay": "true"}
+        return JSONResponse(status_code=claim.status, content=claim.body, headers=headers)
+
+    # The claim is ours, so nothing else can be sent for this key right now.
+    try:
+        status, payload, headers = await run_request(body, meta)
+    except GatewayError:
+        # Nothing worth replaying happened, so free the key for a real retry.
+        await store.release(meta.tenant_id, meta.idempotency_key)
+        raise
+
+    await store.finish(meta.tenant_id, meta.idempotency_key, status, payload)
+    return JSONResponse(status_code=status, content=payload, headers=headers)
+
+
+@router.post("/chat/completions")
 async def chat_completions(
     body: ChatRequest,
-    response: Response,
     meta: RequestMetadata = Depends(get_metadata),
 ):
     check_size(body)
 
-    if body.stream:
-        raise InvalidRequestError("Streaming is not supported yet.")
+    if meta.idempotency_key:
+        return await with_idempotency(body, meta)
 
-    result = await handle_chat(body, meta)
+    status, payload, headers = await run_request(body, meta)
+    return JSONResponse(status_code=status, content=payload, headers=headers)
 
-    response.headers["X-Gateway-Provider"] = result.gateway_metadata.provider
-    return result
+
+@router.get("/requests/{request_id}")
+async def request_result(
+    request_id: str,
+    tenant: TenantContext = Depends(get_tenant),
+):
+    """Where a deferrable caller collects the answer it queued."""
+    stored = await deferrable.get_store().get_result(request_id)
+
+    # A key from another tenant must look exactly like a key that does not exist.
+    if stored is None or stored.get("tenant") != tenant.tenant_id:
+        raise NotFoundError("No result for that request id.")
+
+    if stored["status"] == "dropped":
+        return JSONResponse(
+            status_code=410,
+            content={"status": "dropped", "reason": stored["reason"]},
+        )
+
+    return JSONResponse(status_code=200, content=stored["payload"])

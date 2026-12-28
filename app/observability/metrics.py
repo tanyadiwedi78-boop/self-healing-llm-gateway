@@ -51,6 +51,32 @@ BREAKER_STATE = Gauge(
     ["provider"],
 )
 
+QUEUE_DEPTH = Gauge(
+    "gateway_queue_depth",
+    "Deferrable jobs waiting to be served.",
+)
+
+QUEUE_ENQUEUED = Counter(
+    "gateway_queue_enqueued_total",
+    "Deferrable jobs put on the queue because no provider could serve them.",
+)
+
+QUEUE_DRAINED = Counter(
+    "gateway_queue_drained_total",
+    "Deferrable jobs served from the queue.",
+)
+
+QUEUE_DROPPED = Counter(
+    "gateway_queue_dropped_total",
+    "Deferrable jobs dropped without being served.",
+    ["reason"],
+)
+
+IDEMPOTENT_REPLAYS = Counter(
+    "gateway_idempotent_replays_total",
+    "Requests answered from a stored idempotent response instead of a provider.",
+)
+
 STATE_VALUES = {"closed": 0, "half_open": 1, "open": 2}
 
 
@@ -80,3 +106,23 @@ def observe_latency(provider: str, request_class: str, latency_ms: float) -> Non
 
 def set_breaker_state(provider: str, state: str) -> None:
     BREAKER_STATE.labels(provider=provider).set(STATE_VALUES.get(state, 0))
+
+
+def set_queue_depth(depth: int) -> None:
+    QUEUE_DEPTH.set(depth)
+
+
+def record_queue_enqueued() -> None:
+    QUEUE_ENQUEUED.inc()
+
+
+def record_queue_drained() -> None:
+    QUEUE_DRAINED.inc()
+
+
+def record_queue_dropped(reason: str) -> None:
+    QUEUE_DROPPED.labels(reason=reason).inc()
+
+
+def record_idempotent_replay() -> None:
+    IDEMPOTENT_REPLAYS.inc()

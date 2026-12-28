@@ -80,12 +80,11 @@ class MemoryStore:
     backend = "memory"
 
     def __init__(self):
-        self.settings = get_settings()
         self.samples = {}
         self.breakers = {}
 
     def _recent(self, provider: str) -> list[Sample]:
-        cutoff = now_ms() - self.settings.health_window_seconds * 1000
+        cutoff = now_ms() - get_settings().health_window_seconds * 1000
         kept = [sample for sample in self.samples.get(provider, []) if sample.ts_ms >= cutoff]
         self.samples[provider] = kept
         return kept
@@ -99,18 +98,18 @@ class MemoryStore:
 
     def _view(self, provider: str) -> BreakerView:
         # A provider nobody has recorded yet starts closed, with the configured cooldown.
-        return self.breakers.get(provider) or read_view({}, self.settings)
+        return self.breakers.get(provider) or read_view({}, get_settings())
 
     async def breaker_acquire(self, provider: str) -> bool:
         view = self._view(provider)
-        allowed, new_view = decide_acquire(view, now_ms(), self.settings)
+        allowed, new_view = decide_acquire(view, now_ms(), get_settings())
         if new_view is not None:
             self.breakers[provider] = new_view
         return allowed
 
     async def breaker_record(self, provider: str, ok: bool, trip_needed: bool) -> BreakerView:
         view = self._view(provider)
-        new_view = decide_record(view, ok, trip_needed, now_ms(), self.settings)
+        new_view = decide_record(view, ok, trip_needed, now_ms(), get_settings())
         if new_view is not None:
             self.breakers[provider] = new_view
             return new_view
@@ -133,13 +132,12 @@ class RedisStore:
     backend = "redis"
 
     def __init__(self, client=None):
-        self.settings = get_settings()
         self.client = client or redis_client.get_client()
 
     async def record(self, provider: str, sample: Sample) -> None:
         key = health_key(provider)
-        cutoff = now_ms() - self.settings.health_window_seconds * 1000
-        ttl_seconds = self.settings.health_window_seconds * 2
+        cutoff = now_ms() - get_settings().health_window_seconds * 1000
+        ttl_seconds = get_settings().health_window_seconds * 2
 
         async with self.client.pipeline(transaction=True) as pipe:
             pipe.zadd(key, {encode(sample): sample.ts_ms})
@@ -149,7 +147,7 @@ class RedisStore:
             await pipe.execute()
 
     async def snapshot(self, provider: str):
-        cutoff = now_ms() - self.settings.health_window_seconds * 1000
+        cutoff = now_ms() - get_settings().health_window_seconds * 1000
         members = await self.client.zrangebyscore(health_key(provider), cutoff, "+inf")
 
         samples = []
@@ -168,8 +166,8 @@ class RedisStore:
                 async with self.client.pipeline(transaction=True) as pipe:
                     await pipe.watch(key)
                     raw = await pipe.hgetall(key)
-                    view = read_view(raw, self.settings)
-                    allowed, new_view = decide_acquire(view, now_ms(), self.settings)
+                    view = read_view(raw, get_settings())
+                    allowed, new_view = decide_acquire(view, now_ms(), get_settings())
 
                     if new_view is None:
                         await pipe.unwatch()
@@ -195,8 +193,8 @@ class RedisStore:
                 async with self.client.pipeline(transaction=True) as pipe:
                     await pipe.watch(key)
                     raw = await pipe.hgetall(key)
-                    view = read_view(raw, self.settings)
-                    new_view = decide_record(view, ok, trip_needed, now_ms(), self.settings)
+                    view = read_view(raw, get_settings())
+                    new_view = decide_record(view, ok, trip_needed, now_ms(), get_settings())
 
                     if new_view is None:
                         await pipe.unwatch()
@@ -214,7 +212,7 @@ class RedisStore:
 
     async def breaker_state(self, provider: str) -> str:
         raw = await self.client.hgetall(breaker_key(provider))
-        return read_view(raw, self.settings).state
+        return read_view(raw, get_settings()).state
 
     async def states(self) -> dict:
         # Only the providers we have recorded, which is the ones we have called.

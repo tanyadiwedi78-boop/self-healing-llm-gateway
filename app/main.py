@@ -7,6 +7,7 @@ includes: routing in app/routers, provider choice and fallback in
 app/services/gateway_service.py, provider calls in app/providers.
 """
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -20,6 +21,8 @@ from app.core.logging import setup_logging
 from app.middleware.request_id import RequestIdMiddleware
 from app.providers.registry import check_providers_ready, get_enabled_providers
 from app.routers import chat, health
+from app.queue import deferrable, worker
+from app.storage import idempotency
 from app.storage.health_store import close_store, init_store
 
 logger = logging.getLogger(__name__)
@@ -35,6 +38,13 @@ async def lifespan(app: FastAPI):
     )
     # One pooled connection for the process, and one store for health state.
     await init_store()
+    idempotency.init_store()
+    deferrable.init_store()
+
+    stop_worker = asyncio.Event()
+    worker_task = None
+    if settings.queue_enabled:
+        worker_task = asyncio.create_task(worker.run(stop_worker))
 
     try:
         check_providers_ready()
@@ -45,6 +55,11 @@ async def lifespan(app: FastAPI):
         logger.warning(f"gateway_starting_without_providers reason={error}")
     yield
 
+    if worker_task is not None:
+        stop_worker.set()
+        await worker_task
+    deferrable.close_store()
+    idempotency.close_store()
     await close_store()
     logger.info("gateway_stopping")
 

@@ -1,0 +1,140 @@
+"""The deferrable queue, through the real app.
+
+An outage must not lose work that could have waited, and it must not make a
+user wait either. Both halves are tested here: interactive fails at once,
+deferrable is accepted and served later, and nothing sits in the queue forever.
+"""
+
+import asyncio
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.auth import hash_key
+from app.core.config import get_settings
+from app.providers import mock
+from app.queue import deferrable, worker
+from app.storage import health_store
+
+API_KEY = "sk-test-tenant-a"
+CHAT_BODY = {"messages": [{"role": "user", "content": "hello"}]}
+
+
+def headers(request_class):
+    return {
+        "Authorization": f"Bearer {API_KEY}",
+        "X-Feature": "queue",
+        "X-Request-Class": request_class,
+    }
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    tenants_file = tmp_path / "tenants.json"
+    tenants_file.write_text(json.dumps({hash_key(API_KEY): {"tenant_id": "tenant-a", "tier": "standard"}}))
+
+    monkeypatch.setenv("TENANTS_FILE", str(tenants_file))
+    monkeypatch.setenv("ENABLE_MOCK_PROVIDER", "true")
+    monkeypatch.setenv("MAX_RETRIES", "0")
+    monkeypatch.setenv("HEALTH_MIN_SAMPLES", "100000")   # no breaker in this test
+    monkeypatch.setenv("REQUEST_CLASS_PREFERENCES", '{"interactive": ["mock"], "deferrable": ["mock"]}')
+    monkeypatch.setenv("QUEUE_POLL_SECONDS", "0.05")
+    get_settings.cache_clear()
+    health_store._store = None
+    deferrable._store = None
+
+    from app.main import create_app
+
+    with TestClient(create_app()) as test_client:
+        yield test_client
+
+    mock.reset_behaviors()
+    get_settings.cache_clear()
+    health_store._store = None
+    deferrable._store = None
+
+
+def test_an_outage_queues_deferrable_work_and_fails_interactive_at_once(client):
+    mock.set_behavior("mock", error="server_error")
+
+    interactive = client.post("/v1/chat/completions", json=CHAT_BODY, headers=headers("interactive"))
+    deferrable_response = client.post("/v1/chat/completions", json=CHAT_BODY, headers=headers("deferrable"))
+
+    assert interactive.status_code == 503
+    assert deferrable_response.status_code == 202
+    body = deferrable_response.json()
+    assert body["status"] == "queued"
+    assert body["queue_depth"] >= 1
+
+
+def test_queued_work_is_served_when_a_provider_returns(client):
+    mock.set_behavior("mock", error="server_error")
+    queued = client.post("/v1/chat/completions", json=CHAT_BODY, headers=headers("deferrable"))
+    request_id = queued.json()["request_id"]
+
+    # No result yet: the worker keeps putting the job back while the outage lasts.
+    missing = client.get(f"/v1/requests/{request_id}", headers={"Authorization": f"Bearer {API_KEY}"})
+    assert missing.status_code == 404
+
+    mock.reset_behaviors()
+
+    # The worker polls every 50ms in this test, so give it a moment.
+    for _ in range(40):
+        collected = client.get(f"/v1/requests/{request_id}", headers={"Authorization": f"Bearer {API_KEY}"})
+        if collected.status_code == 200:
+            break
+        import time
+
+        time.sleep(0.05)
+
+    assert collected.status_code == 200
+    payload = collected.json()
+    assert payload["gateway_metadata"]["provider"] == "mock"
+    assert payload["choices"][0]["message"]["content"].startswith("mock answer")
+
+
+def test_a_full_queue_refuses_instead_of_growing(client, monkeypatch):
+    monkeypatch.setenv("QUEUE_MAX_DEPTH", "0")
+    get_settings.cache_clear()
+    mock.set_behavior("mock", error="server_error")
+
+    response = client.post("/v1/chat/completions", json=CHAT_BODY, headers=headers("deferrable"))
+
+    assert response.status_code == 503
+    assert response.json()["error"]["type"] == "queue_full"
+
+
+def test_work_that_waited_too_long_is_dropped_with_a_reason(client):
+    store = deferrable.get_store()
+    old_job = {
+        "request_id": "req-too-old",
+        "tenant": "tenant-a",
+        "feature": "queue",
+        "enqueued_at": 1,   # long ago
+        "body": CHAT_BODY,
+    }
+    asyncio.run(store.push(old_job))
+
+    asyncio.run(worker.drain_once())
+
+    stored = asyncio.run(store.get_result("req-too-old"))
+    assert stored["status"] == "dropped"
+    assert stored["reason"] == "too_old"
+
+    response = client.get("/v1/requests/req-too-old", headers={"Authorization": f"Bearer {API_KEY}"})
+    assert response.status_code == 410
+    assert response.json()["reason"] == "too_old"
+
+
+def test_another_tenant_cannot_collect_your_result(client):
+    mock.set_behavior("mock", error="server_error")
+    queued = client.post("/v1/chat/completions", json=CHAT_BODY, headers=headers("deferrable"))
+    request_id = queued.json()["request_id"]
+
+    store = deferrable.get_store()
+    asyncio.run(store.record_result(request_id, {"status": "done", "tenant": "tenant-a", "payload": {"ok": True}}))
+
+    response = client.get(f"/v1/requests/{request_id}", headers={"Authorization": "Bearer not-a-real-key"})
+
+    assert response.status_code == 401

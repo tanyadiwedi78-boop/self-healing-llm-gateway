@@ -179,6 +179,32 @@ class ForbiddenError(GatewayError):
     error_type = "forbidden"
 
 
+class IdempotencyConflictError(GatewayError):
+    """The same key is already in flight. The first request has not finished."""
+    http_status = 409
+    error_type = "idempotency_in_flight"
+    retryable = True
+
+
+class IdempotencyKeyReusedError(GatewayError):
+    """The same key arrived with a different body. That is a client bug, not a replay."""
+    http_status = 422
+    error_type = "idempotency_key_reused"
+    retryable = False
+
+
+class QueueFullError(GatewayError):
+    """Deferrable work arrived while the queue was at its limit."""
+    http_status = 503
+    error_type = "queue_full"
+    retryable = True
+
+
+class NotFoundError(GatewayError):
+    http_status = 404
+    error_type = "not_found"
+
+
 class RequestTooLargeError(GatewayError):
     http_status = 413
     error_type = "request_too_large"

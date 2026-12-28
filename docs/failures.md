@@ -169,13 +169,37 @@ next request                       -> state closed
 
 ## 8. A retry after a write
 
-**Not built.** Today a retry can repeat a side effect: the gateway retries a retryable error whether or not the request is safe to repeat, and the `Idempotency-Key` header is read and then ignored. This is the failure the architecture file itself calls out, and it is step 6 of the plan. Nothing in this repo claims otherwise, and there is no test to point at.
+**What an application sees without a gateway:** a retry after a timeout can repeat a side effect, because nothing on the wire tells the provider the first attempt already happened.
+
+**What the gateway does:** a request that carries an `Idempotency-Key` claims that key before anything is sent. A repeat with the same key and the same body returns the stored response with `X-Idempotency-Replay: true` and makes no provider call at all. A request that failed has its key released, so a genuine retry is still allowed to run.
+
+**Reproduce:**
+
+```
+curl -X POST http://127.0.0.1:8000/v1/chat/completions -H "Authorization: Bearer $KEY" \
+  -H "X-Feature: idem" -H "Idempotency-Key: order-77" \
+  -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"hi"}]}'
+```
+
+Run it twice and check the second response: `X-Idempotency-Replay: true`, the same body, and `gateway_requests_total` still at one provider call.
+
+Measured on this repo with the mock provider: two requests, one provider call, `gateway_idempotent_replays_total 1`.
+
+**Proved by:** `tests/unit/test_idempotency.py`.
 
 ---
 
 ## 9. A duplicate idempotency key
 
-**Not built.** The header is parsed into `RequestMetadata.idempotency_key` and nothing reads it. A duplicate key today makes a second provider call.
+**What an application sees:** three distinct answers, and they are all honest.
+
+- Same key, same body, first request finished: the stored response, replayed.
+- Same key, different body: `422 idempotency_key_reused`. The key was used to ask a different question, and replaying the first answer would be a lie.
+- Same key while the first request is still running: `409 idempotency_in_flight`, and the second request never reaches a provider.
+
+Keys are scoped to the tenant, so two tenants using the same key do not collide. A key lives for `IDEMPOTENCY_TTL_SECONDS`; an unfinished claim expires after `IDEMPOTENCY_IN_FLIGHT_TTL_SECONDS`, so a crashed request cannot block a key forever.
+
+**Proved by:** `tests/unit/test_idempotency.py::test_a_different_body_on_the_same_key_is_refused`, `::test_a_duplicate_while_the_first_is_in_flight_gets_409`, `::test_two_tenants_can_use_the_same_key`.
 
 ---
 
@@ -185,9 +209,34 @@ next request                       -> state closed
 
 ---
 
-## 11. The queue is full
+## 11. Deferrable work during an outage
 
-**Not built.** There is no queue. A deferrable request behaves exactly like an interactive one: it fails fast when every provider is degraded, instead of waiting for one to recover.
+**What an application sees without a gateway:** a nightly batch job and a user waiting on a reply get the same treatment, so an outage either loses the batch or makes the user wait for it.
+
+**What the gateway does:** the request class decides. Interactive callers get `503` immediately. Deferrable work is accepted with `202`, a request id and the current queue depth, waits on the queue, and is served when a provider comes back. The caller collects it from `GET /v1/requests/{request_id}`, and the result is scoped to the tenant that queued it.
+
+**Reproduce:** with every provider failing, send one request of each class, then bring a provider back:
+
+```
+curl -X POST .../v1/chat/completions -H "X-Request-Class: interactive" ...   # 503
+curl -X POST .../v1/chat/completions -H "X-Request-Class: deferrable" ...    # 202 {"status":"queued","request_id":"...","queue_depth":1}
+curl .../v1/requests/<request_id> -H "Authorization: Bearer $KEY"           # 200 when served
+```
+
+Measured on this repo: interactive `503 all_providers_failed`, deferrable `202` with `queue_depth: 1`, then after the provider returned the collected answer came from that provider and `gateway_queue_depth` fell to 0 with `gateway_queue_drained_total 1`.
+
+**Proved by:** `tests/unit/test_queue.py`.
+
+---
+
+## 11a. The queue is full, or the work is too old
+
+Two limits, both deliberate.
+
+- A full queue refuses with `503 queue_full` instead of growing until it becomes its own outage. The depth check and the write are one transaction, so two workers cannot both take the last slot.
+- Work older than `QUEUE_MAX_AGE_SECONDS` is dropped when it is picked up, recorded with the reason `too_old`, and answers `410` if the caller asks for it. Serving a nine hundred second old answer to a request nobody is waiting for is worse than saying it was dropped.
+
+**Proved by:** `tests/unit/test_queue.py::test_a_full_queue_refuses_instead_of_growing`, `::test_work_that_waited_too_long_is_dropped_with_a_reason`, `::test_another_tenant_cannot_collect_your_result`.
 
 ---
 
@@ -235,7 +284,7 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions -H "Authorization: Bearer
 
 ## 15. What the metrics show
 
-`GET /metrics` carries one series per fact a chaos run needs: `gateway_requests_total{provider, request_class, status}`, `gateway_errors_total{provider, error_type}`, `gateway_fallbacks_total{request_class}`, `gateway_breaker_opens_total{provider}`, `gateway_breaker_state{provider}` (0 closed, 1 half open, 2 open), `gateway_latency_ms{provider, request_class}` as a histogram, and `gateway_cost_usd_total{tenant, feature}`.
+`GET /metrics` carries one series per fact a chaos run needs: `gateway_requests_total{provider, request_class, status}`, `gateway_errors_total{provider, error_type}`, `gateway_fallbacks_total{request_class}`, `gateway_breaker_opens_total{provider}`, `gateway_breaker_state{provider}` (0 closed, 1 half open, 2 open), `gateway_latency_ms{provider, request_class}` as a histogram, `gateway_cost_usd_total{tenant, feature}`, `gateway_queue_depth`, `gateway_queue_enqueued_total`, `gateway_queue_drained_total`, `gateway_queue_dropped_total{reason}`, and `gateway_idempotent_replays_total`.
 
 p50 and p95 come from the histogram:
 
