@@ -38,6 +38,7 @@ from app.observability import metrics
 from app.providers import caller
 from app.providers.models import CONTINUE_PROMPT
 from app.services import gateway_service
+from app.storage import spend
 from app.schemas.requests import ChatRequest
 from app.services.cost_service import calculate_cost
 from app.resilience.retry import MIN_USEFUL_SECONDS, attempt_timeout, deadline_from, remaining_seconds
@@ -95,20 +96,69 @@ def prompt_tokens(request: ChatRequest) -> int:
     return approximate_tokens("x" * chars) if chars else 1
 
 
-def stream_metadata(request_id: str, provider, partial: str, attempts: list[str], started: float) -> dict:
-    tokens = approximate_tokens(partial)
+def resolve_usage(request: ChatRequest, text: str, usage: dict | None) -> tuple[int, int, str]:
+    """Token counts for a streamed answer, and where they came from.
+
+    A provider that reports usage in its final chunk is believed. One that does
+    not is estimated from the text, and the answer says so, because a cost that
+    is an estimate and a cost that is a bill must not look the same in a table.
+    """
+    estimated_prompt = prompt_tokens(request)
+    estimated_completion = approximate_tokens(text) if text else 0
+
+    if usage:
+        prompt = int(usage.get("prompt_tokens") or estimated_prompt)
+        completion = int(usage.get("completion_tokens") or estimated_completion)
+        return prompt, completion, "provider"
+
+    return estimated_prompt, estimated_completion, "estimated"
+
+
+def stream_metadata(
+    request: ChatRequest,
+    request_id: str,
+    provider,
+    text: str,
+    usage: dict | None,
+    attempts: list[str],
+    started: float,
+) -> dict:
+    prompt, completion, source = resolve_usage(request, text, usage)
+    cost = calculate_cost(provider.model, prompt, completion)
     return {
         "gateway_metadata": {
             "provider": provider.name,
             "request_id": request_id,
             "latency_ms": (time.perf_counter() - started) * 1000,
-            "cost_usd": calculate_cost(provider.model, tokens, tokens),
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "cost_usd": cost,
+            "usage_source": source,
+            "usage_is_estimated": source != "provider",
             "fallback_used": len(attempts) > 0,
             "attempts": attempts,
             "streamed": True,
-            "usage_is_estimated": True,
         }
     }
+
+
+async def finish_stream(meta, request, provider, text: str, usage: dict | None, attempts, started) -> dict:
+    """Everything a finished stream owes: the metadata, the metrics, the spend."""
+    metadata = stream_metadata(request, meta.request_id, provider, text, usage, attempts, started)
+    gateway_metadata = metadata["gateway_metadata"]
+
+    metrics.record_stream_usage(
+        gateway_metadata["usage_source"],
+        gateway_metadata["prompt_tokens"],
+        gateway_metadata["completion_tokens"],
+        gateway_metadata["cost_usd"],
+    )
+    metrics.record_cost(meta.tenant_id, meta.feature, gateway_metadata["cost_usd"])
+    metrics.observe_latency(provider.name, meta.request_class, gateway_metadata["latency_ms"])
+    # A streamed request costs money like any other, so the tenant's budget has
+    # to see it. Without this line a tenant could stream all day for free.
+    await spend.get_store().add_spend(meta.tenant_id, gateway_metadata["cost_usd"])
+    return metadata
 
 
 def assemble_tool_calls(fragments: list[dict]) -> list[dict]:
@@ -181,6 +231,7 @@ async def stream_chat(request: ChatRequest, meta):
 
     attempts = []
     partial = ""
+    usage = None
     last_error = None
 
     for position, provider in enumerate(providers):
@@ -203,6 +254,9 @@ async def stream_chat(request: ChatRequest, meta):
 
         try:
             async for delta in caller.stream(provider, body, max_tokens, timeout):
+                if delta.usage:
+                    # The provider's own token counts, on the final chunk.
+                    usage = delta.usage
                 if not delta.content:
                     continue
                 partial += delta.content
@@ -231,7 +285,7 @@ async def stream_chat(request: ChatRequest, meta):
         if attempts:
             metrics.record_fallback(meta.request_class)
 
-        metadata = stream_metadata(meta.request_id, provider, partial, attempts, started)
+        metadata = await finish_stream(meta, request, provider, partial, usage, attempts, started)
         yield sse(metadata)
         yield sse_done()
         return
@@ -344,7 +398,7 @@ async def stream_tool_call(request: ChatRequest, meta):
             yield sse(chunk(text, provider.name, meta.request_id))
         yield sse(tool_chunk(calls, provider.name, meta.request_id))
 
-        metadata = stream_metadata(meta.request_id, provider, text, attempts, started)
+        metadata = await finish_stream(meta, request, provider, text, usage, attempts, started)
         metadata["gateway_metadata"].update(
             {
                 "tool_calls": len(calls),

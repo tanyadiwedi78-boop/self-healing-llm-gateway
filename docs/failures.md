@@ -392,6 +392,26 @@ What this does not prove: a real provider dropping a real connection in the midd
 
 ---
 
+## 16b. The cost of a streamed answer
+
+**What an application sees without a gateway:** a streaming proxy that reports no usage, so every streamed answer has to be priced by guessing from text length, and the guess is indistinguishable from a bill.
+
+**What the gateway does:** it asks the provider for usage on the final chunk (`stream_options: {"include_usage": true}`). When the block arrives it is used as it is; when it does not, the cost is estimated from the text. The final metadata chunk carries `prompt_tokens`, `completion_tokens`, `cost_usd`, `usage_source` (`provider` or `estimated`) and `usage_is_estimated`. The stream is also charged to the tenant's budget, which it was not before.
+
+**Reproduce** against a real provider:
+
+```
+GEMINI_API_KEY=... python scripts/real_agent_run.py --only stream
+```
+
+Measured on 2026-12-28 with the real Gemini key: a streamed `Red, blue` came back with `usage_source: provider`, 8 prompt and 3 completion tokens, $0.0000065 at `pricing.json`; a streamed `get_weather` tool call came back with 77 prompt and 17 completion tokens and $0.00004475. Against a mock that sends no usage block the same request reported `usage_source: estimated` and `usage_is_estimated: true`.
+
+**Proved by:** `tests/unit/test_stream_usage.py`.
+
+What this does not prove: that every provider sends a usage block. One real provider does; a provider that does not is handled by the estimate path, which the mock exercises.
+
+---
+
 ## 17. What the metrics show
 
 `GET /metrics` carries one series per fact a chaos run needs: `gateway_requests_total{provider, request_class, status}`, `gateway_errors_total{provider, error_type}`, `gateway_fallbacks_total{request_class}`, `gateway_breaker_opens_total{provider}`, `gateway_breaker_state{provider}` (0 closed, 1 half open, 2 open), `gateway_latency_ms{provider, request_class}` as a histogram, `gateway_cost_usd_total{tenant, feature}`, `gateway_queue_depth`, `gateway_queue_enqueued_total`, `gateway_queue_drained_total`, `gateway_queue_dropped_total{reason}`, `gateway_idempotent_replays_total`, `gateway_budget_refusals_total{tenant}`, and `gateway_tool_call_restarts_total{provider}`.

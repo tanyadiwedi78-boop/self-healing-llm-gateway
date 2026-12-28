@@ -77,6 +77,9 @@ def as_dict(value) -> dict:
         return value
     if hasattr(value, "model_dump"):
         return value.model_dump(exclude_none=True)
+    if hasattr(value, "__dict__"):
+        # An SDK object without a pydantic model: its attributes are the fields.
+        return {key: item for key, item in vars(value).items() if item is not None}
     return dict(value)
 
 

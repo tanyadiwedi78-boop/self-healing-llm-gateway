@@ -96,8 +96,10 @@ def prompt_chars(request) -> int:
 
 
 def usage_for(request, completion_tokens: int) -> dict:
+    # A provider's tokenizer is not characters/4. That difference is the reason
+    # a reported count and an estimated one are labelled separately.
     return {
-        "prompt_tokens": max(1, prompt_chars(request) // 4),
+        "prompt_tokens": max(1, prompt_chars(request) // 3),
         "completion_tokens": max(1, completion_tokens),
     }
 

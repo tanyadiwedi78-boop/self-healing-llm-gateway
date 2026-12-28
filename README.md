@@ -77,6 +77,7 @@ Every row says what the gateway does today and which test proves it. A row that 
 | A stream breaks during a tool call | A tool call is not continued, it is restarted. Fragments are held until one provider has finished the call, so a break throws the partial call away and the next provider starts the same call from the original request. The caller gets one complete call whose arguments parse, never a fragment and never a merged object. | `tests/unit/test_tool_calls.py::test_a_break_during_a_tool_call_stream_restarts_on_the_next_provider`, `::test_no_part_of_the_broken_call_reaches_the_caller` |
 | An agent sends a tool result back | The conversation keeps its shape: an assistant message with `tool_calls`, then a `tool` message addressed by `tool_call_id`, both passed to the provider unchanged. Tools and `tool_choice` reach the provider as the caller wrote them. | `tests/unit/test_tool_calls.py::test_a_tool_result_round_trip_reaches_the_provider` |
 | A provider returns a tool call whose arguments are not JSON | It is treated as a provider failure, recorded against its health, and the next provider is asked. A caller that runs tools must never be handed arguments that do not parse. | `tests/unit/test_tool_calls.py::test_a_provider_that_sends_broken_json_is_not_believed` |
+| The cost of a streamed answer | The provider's own usage block is read from the final chunk when it sends one, and an estimate from text length is used only when it does not. Every answer says which it used, the two are counted separately in `/metrics`, and a streamed request is charged to the tenant's budget like any other. | `tests/unit/test_stream_usage.py` |
 | A retry after a write | A request with an `Idempotency-Key` claims the key before anything is sent. A repeat returns the stored answer with `X-Idempotency-Replay: true` and never reaches a provider, so a retry cannot repeat a side effect. | `tests/unit/test_idempotency.py::test_the_same_key_twice_makes_one_provider_call` |
 | A duplicate idempotency key | The same key with a different body is a `422 idempotency_key_reused`, not a replay of an answer to a different question. A duplicate while the first is still running gets `409`. Keys are scoped per tenant, so two tenants cannot collide. | `tests/unit/test_idempotency.py` |
 | A tenant over budget | Cost is added to the tenant's spend after every answered request, and the budget is checked before the next one is sent. Over budget answers `429 budget_exceeded` with no provider call, and one tenant running out does not touch another. | `tests/unit/test_budgets.py` |
@@ -108,7 +109,7 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions \
 
 ## Status
 
-Built and tested: request path, tenant auth, metadata, deadlines, retries with backoff and jitter, provider fallback, per class routing, Redis health window, circuit breaker with half open probes and stated recovery, idempotency keys, the deferrable queue with result collection, per tenant budgets, streaming with mid-stream continuation, tool calls with restart-on-break, chaos injection, Prometheus metrics, per provider pricing, and a concurrent load test.
+Built and tested: request path, tenant auth, metadata, deadlines, retries with backoff and jitter, provider fallback, per class routing, Redis health window, circuit breaker with half open probes and stated recovery, idempotency keys, the deferrable queue with result collection, per tenant budgets, streaming with mid-stream continuation, tool calls with restart-on-break, streamed cost from the provider's own usage block, chaos injection, Prometheus metrics, per provider pricing, and a concurrent load test.
 
 Next: the ninety second demo recording, and hedging after that.
 
@@ -161,6 +162,24 @@ Six of the eight tests in `tests/unit/test_tool_calls.py` fail on `step10-deadli
 
 What is not proven: a real provider dropping a connection in the middle of a streamed tool call. The passthrough itself is exercised against the mock, and the argument-fragment merge is the same code a real provider's fragments go through.
 
+## Streaming cost: reported by the provider, or estimated and labelled
+
+Providers do not report usage in the middle of a stream. Most send a usage block in the final chunk if the request asks for it, and the gateway now asks (`stream_options: {"include_usage": true}`) and reads it. When a provider sends nothing, the cost is estimated from the length of the text, and the answer says so. A number that is a bill and a number that is a guess must not look the same in a table.
+
+Measured against the real Gemini key on 2026-12-28, one gateway process, real Redis:
+
+| What | Token counts | Where they came from | Cost at `pricing.json` |
+|---|---|---|---|
+| A streamed prose answer, `Red, blue` | 8 prompt, 3 completion | `usage_source: provider` | $0.0000065 |
+| A streamed tool call, `get_weather` | 77 prompt, 17 completion | `usage_source: provider` | $0.00004475 |
+| The same shape against a mock that sends no usage block | 4 prompt, 4 completion | `usage_source: estimated`, `usage_is_estimated: true` | not priced: the mock is $0 in `pricing.json` |
+
+The first two are the provider's own counts, which is why the tool call's prompt is 77 tokens and not the 10 a character estimate of the message would produce: a tool schema is expensive, and only the provider knows by how much.
+
+The metadata chunk of every stream carries `prompt_tokens`, `completion_tokens`, `cost_usd`, `usage_source` and `usage_is_estimated`. `/metrics` counts the two sources separately (`gateway_stream_usage_total{source}`, `gateway_stream_tokens_total{source,kind}`, `gateway_stream_cost_usd_total{source}`), so a run can report how much of its cost figure is measured.
+
+Streamed requests are now charged to the tenant's budget. Before this branch they were not charged at all: a tenant could stream all day and the budget would never see it.
+
 ## Known trade-offs
 
 - The chat endpoint does not declare a `response_model`. A deferrable request can answer `202` with a queue acknowledgement instead of a completion, so an accurate schema would be a union, and a tight schema that describes only the happy path would lie. Loose beats wrong for now.
@@ -170,10 +189,12 @@ What is not proven: a real provider dropping a connection in the middle of a str
 - The deadline is split across the providers still to be tried, so with several candidates left an attempt gets less than the provider's own timeout. A provider that would have answered in five seconds against a twelve second deadline gets six, not twelve, when one other candidate is behind it. That is the price of never handing the last provider an empty budget.
 - The model ids in `config.py` are unverified against the live providers. Prices come from the published pages recorded in `pricing.json`.
 - Streaming continuation is proven against the mock and against an injected drop, not against a real provider connection. The section above says exactly which parts.
+- A provider reports usage only in its final chunk, so a stream's exact cost is known after the money is spent. The budget is checked before the stream against what the tenant has already spent, exactly as for a buffered request, so one stream can overshoot the budget by its own cost.
+- A provider that does not report usage gets an estimate, labelled as one. The estimate is characters/4, which is wrong in the third decimal and can be wrong by more on a prompt full of JSON or tool schemas.
 - A tool-call stream is atomic by design: the caller gets nothing until the whole call has arrived, so the time to the first byte of a tool call is the whole call's latency. That is the price of never handing an application half a JSON object. A caller that wants token-by-token prose and tool calls in the same response is not served by this.
 - A tool-call restart re-runs the call on the next provider, so the work the first provider did is lost rather than resumed. For an agent that is the right trade: a resumed tool call is a corrupted one.
 - Hedged requests are described in `architecture.md` and not built. They are the next optimisation after the chaos endpoint, since hedging roughly doubles spend and needs the cost budget first.
 
 ## Metrics
 
-`GET /metrics` exposes, per provider and per request class: request attempts by outcome, errors by type, fallbacks, breaker opens, breaker state as a gauge, request latency as a histogram (p50 and p95 through `histogram_quantile`), cost by tenant and feature, queue depth, jobs enqueued, drained and dropped by reason, idempotent replays, and budget refusals by tenant. That is the set a chaos run is read from, so the before and after table is measured rather than described.
+`GET /metrics` exposes, per provider and per request class: request attempts by outcome, errors by type, fallbacks, breaker opens, breaker state as a gauge, request latency as a histogram (p50 and p95 through `histogram_quantile`), cost by tenant and feature, streamed requests and their tokens and cost split by whether the counts were reported or estimated, tool-call restarts by provider, queue depth, jobs enqueued, drained and dropped by reason, idempotent replays, and budget refusals by tenant. That is the set a chaos run is read from, so the before and after table is measured rather than described.

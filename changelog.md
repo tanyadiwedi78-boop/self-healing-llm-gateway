@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased] - 2026-10-15
 
+### Streamed cost from the provider's own usage block (2026-12-28, branch `step12-stream-usage`)
+
+Every streamed answer used to be priced from characters/4 and reported as if that were the cost.
+
+- The gateway asks for usage on the final chunk and reads it. Real Gemini does send it: a streamed prose answer reported 8 prompt and 3 completion tokens, and a streamed tool call 77 and 17, both `usage_source: provider`.
+- When a provider sends nothing, the cost is an estimate, and the answer says `usage_source: estimated` and `usage_is_estimated: true`.
+- The metadata chunk now carries the token counts and their source; `/metrics` counts reported and estimated streams, tokens and cost separately.
+- Streamed requests are charged to the tenant's budget. Before this, a stream was free: the spend was never added.
+- `as_dict` now handles SDK objects that are neither dicts nor pydantic models, which is how a provider's usage object can arrive.
+
+Seven tests in `tests/unit/test_stream_usage.py`. Suite 156 → 163.
+
+
 ### Agent traffic: tool calls restart instead of continuing (2026-12-28, branch `step11-tool-calls`)
 
 The gateway only understood prose. An agent sends `tools`, gets back a tool call, and sends the tool's result as a `tool` message addressed by `tool_call_id`; none of that survived the request schema, so a tool call was silently dropped at the edge.

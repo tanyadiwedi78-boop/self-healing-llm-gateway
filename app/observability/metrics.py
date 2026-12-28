@@ -89,6 +89,24 @@ TOOL_CALL_RESTARTS = Counter(
     ["provider"],
 )
 
+STREAM_USAGE = Counter(
+    "gateway_stream_usage_total",
+    "Streamed requests by where their token counts came from.",
+    ["source"],
+)
+
+STREAM_TOKENS = Counter(
+    "gateway_stream_tokens_total",
+    "Tokens on the stream path, reported by the provider or estimated.",
+    ["source", "kind"],
+)
+
+STREAM_COST = Counter(
+    "gateway_stream_cost_usd_total",
+    "Cost of streamed requests in USD, by where the token counts came from.",
+    ["source"],
+)
+
 STATE_VALUES = {"closed": 0, "half_open": 1, "open": 2}
 
 
@@ -146,3 +164,10 @@ def record_budget_refusal(tenant: str) -> None:
 
 def record_tool_call_restart(provider: str) -> None:
     TOOL_CALL_RESTARTS.labels(provider=provider).inc()
+
+
+def record_stream_usage(source: str, prompt_tokens: int, completion_tokens: int, cost_usd: float) -> None:
+    STREAM_USAGE.labels(source=source).inc()
+    STREAM_TOKENS.labels(source=source, kind="prompt").inc(prompt_tokens)
+    STREAM_TOKENS.labels(source=source, kind="completion").inc(completion_tokens)
+    STREAM_COST.labels(source=source).inc(cost_usd)
