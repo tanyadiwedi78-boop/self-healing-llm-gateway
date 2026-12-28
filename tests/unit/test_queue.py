@@ -143,21 +143,59 @@ def test_another_tenant_cannot_collect_your_result(client):
 def test_concurrent_pushes_never_lose_a_job_or_exceed_the_limit(monkeypatch):
     # The first version of this used a WATCH loop: twelve clients pushing at
     # once exhausted its retries and callers were told the queue was full when
-    # it was only busy. This test is what that bug looked like.
+    # it was only busy. The second read the stream's length and then added, so
+    # two callers could both pass a queue with room for one. This test is what
+    # that bug looks like, at the store the app itself builds.
     from fakeredis.aioredis import FakeRedis
 
-    from app.queue.deferrable import RedisQueue
+    from app.queue.stream_queue import RedisStreamQueue
+    from app.storage import redis_client
 
     monkeypatch.setenv("QUEUE_MAX_DEPTH", "10")
     get_settings.cache_clear()
+    fake = FakeRedis(decode_responses=True)
+    monkeypatch.setattr(redis_client, "get_client", lambda: fake)
+    monkeypatch.setattr(deferrable, "_store", None)
 
-    store = RedisQueue(FakeRedis(decode_responses=True))
+    async def scenario():
+        await deferrable.init_store()
+        store = deferrable.get_store()
+        assert isinstance(store, RedisStreamQueue)
 
-    async def push_many():
         jobs = [{"request_id": f"req-{index}", "tenant": "tenant-a"} for index in range(30)]
-        return await asyncio.gather(*[store.push(job) for job in jobs])
+        accepted = await asyncio.gather(*[store.push(job) for job in jobs])
+        return accepted, await store.depth()
 
-    accepted = asyncio.run(push_many())
+    accepted, depth = asyncio.run(scenario())
 
     assert sum(1 for result in accepted if result) == 10
-    assert asyncio.run(store.depth()) == 10
+    assert depth == 10
+
+
+def test_a_finished_job_gives_its_slot_back(monkeypatch):
+    # A stream keeps every entry it ever held, so its length cannot say whether
+    # there is room: a queue that used XLEN as its depth refused every caller
+    # for good once it had admitted its limit once. The slot comes back when
+    # the job is acknowledged, and the entry leaves the stream with it.
+    from fakeredis.aioredis import FakeRedis
+
+    from app.queue.stream_queue import RedisStreamQueue
+
+    monkeypatch.setenv("QUEUE_MAX_DEPTH", "1")
+    get_settings.cache_clear()
+    store = RedisStreamQueue(FakeRedis(decode_responses=True))
+
+    async def scenario():
+        await store.ensure_group()
+        first = await store.push({"request_id": "one"})
+        refused = await store.push({"request_id": "two"})
+        entry_id, _job = await store.pop()
+        await store.ack(entry_id)
+        return first, refused, await store.depth(), await store.push({"request_id": "three"})
+
+    first, refused, depth, later = asyncio.run(scenario())
+
+    assert first is True
+    assert refused is False
+    assert depth == 0
+    assert later is True

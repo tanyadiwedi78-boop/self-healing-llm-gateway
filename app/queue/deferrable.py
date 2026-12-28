@@ -10,7 +10,6 @@ maximum age so stale work is dropped with a reason instead of served late, and
 a single drain loop that never hammers a provider that is still down.
 """
 
-import json
 import logging
 import time
 
@@ -19,9 +18,6 @@ from app.queue.stream_queue import RedisStreamQueue
 from app.storage import redis_client
 
 logger = logging.getLogger(__name__)
-
-QUEUE_KEY = "gw:queue"
-COUNT_KEY = "gw:queue:count"
 
 
 def result_key(request_id: str) -> str:
@@ -40,9 +36,6 @@ class MemoryQueue:
             return False
         self.jobs.append(job)
         return True
-
-    async def push_front(self, job: dict) -> None:
-        self.jobs.insert(0, job)
 
     async def pop(self) -> dict | None:
         if not self.jobs:
@@ -73,67 +66,6 @@ class MemoryQueue:
     async def close(self) -> None:
         self.jobs.clear()
         self.results.clear()
-
-
-class RedisQueue:
-    backend = "redis"
-
-    def __init__(self, client=None):
-        self.client = client or redis_client.get_client()
-
-    async def push(self, job: dict) -> bool:
-        # Admission is one INCR, which is atomic on its own: no WATCH retries to
-        # exhaust under load, and no reading a depth that another client is
-        # about to change. The counter is the number of admitted jobs, not the
-        # list length, so it can be trusted for the decision.
-        count = await self.client.incr(COUNT_KEY)
-        if count > get_settings().queue_max_depth:
-            await self.client.decr(COUNT_KEY)
-            return False
-
-        await self.client.rpush(QUEUE_KEY, json.dumps(job))
-        return True
-
-    async def push_front(self, job: dict) -> None:
-        # The worker putting a job back re-admits it, so it takes a slot again.
-        await self.client.incr(COUNT_KEY)
-        await self.client.lpush(QUEUE_KEY, json.dumps(job))
-
-    async def pop(self) -> dict | None:
-        raw = await self.client.lpop(QUEUE_KEY)
-        if raw is None:
-            return None
-
-        left = await self.client.decr(COUNT_KEY)
-        if left < 0:
-            # The counter drifted (a crash between INCR and RPUSH). Clamp it.
-            await self.client.set(COUNT_KEY, 0)
-        return json.loads(raw)
-
-    async def depth(self) -> int:
-        return await self.client.llen(QUEUE_KEY)
-
-    async def reconcile(self) -> int:
-        # Called at startup: the list is the truth, the counter follows it.
-        depth = await self.client.llen(QUEUE_KEY)
-        await self.client.set(COUNT_KEY, depth)
-        return depth
-
-    async def record_result(self, request_id: str, payload: dict) -> None:
-        await self.client.set(
-            result_key(request_id),
-            json.dumps(payload),
-            ex=get_settings().queue_result_ttl_seconds,
-        )
-
-    async def get_result(self, request_id: str) -> dict | None:
-        raw = await self.client.get(result_key(request_id))
-        if raw is None:
-            return None
-        return json.loads(raw)
-
-    async def close(self) -> None:
-        return None
 
 
 _store = None

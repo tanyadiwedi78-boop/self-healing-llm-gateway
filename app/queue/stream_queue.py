@@ -23,6 +23,9 @@ logger = logging.getLogger(__name__)
 STREAM_KEY = "gw:queue:stream"
 DEAD_KEY = "gw:queue:dead"
 GROUP = "gw-workers"
+# The number of jobs admitted and not yet finished. It is the queue's real
+# depth: a stream keeps every entry it ever held, so its own length counts
+# finished work too and cannot decide whether there is room.
 COUNT_KEY = "gw:queue:count"
 
 
@@ -59,16 +62,17 @@ class RedisStreamQueue:
                 raise
 
     async def push(self, job: dict) -> bool:
-        depth = await self.client.xlen(STREAM_KEY)
-        if depth >= get_settings().queue_max_depth:
+        # Admission is one INCR, which is atomic on its own: two callers cannot
+        # both read a depth with room for one and both add. The counter is the
+        # number of admitted jobs, not the stream's length, and a refused
+        # caller gives its slot back at once.
+        count = await self.client.incr(COUNT_KEY)
+        if count > get_settings().queue_max_depth:
+            await self.client.decr(COUNT_KEY)
             return False
+
         await self.client.xadd(STREAM_KEY, {"job": json.dumps(job)})
         return True
-
-    async def push_front(self, job: dict) -> None:
-        # A stream has no front. A retried job goes to the tail, which is the
-        # price of never losing it.
-        await self.client.xadd(STREAM_KEY, {"job": json.dumps(job)})
 
     async def pop(self) -> tuple[str, dict] | None:
         """Take one job: a new entry first, then one abandoned by a dead worker."""
@@ -97,7 +101,19 @@ class RedisStreamQueue:
         return int(pending[0]["times_delivered"]) if pending else 1
 
     async def ack(self, entry_id: str) -> None:
-        await self.client.xack(STREAM_KEY, GROUP, entry_id)
+        # The entry is finished, so it leaves the stream as well as the pending
+        # list, and its admission slot goes back. Only the consumer whose XACK
+        # removed it releases the slot: a duplicate delivery acknowledges an
+        # entry another consumer already finished, and that must not count twice.
+        removed = await self.client.xack(STREAM_KEY, GROUP, entry_id)
+        if not removed:
+            return
+
+        await self.client.xdel(STREAM_KEY, entry_id)
+        left = await self.client.decr(COUNT_KEY)
+        if left < 0:
+            # The counter drifted (a crash between INCR and XADD). Clamp it.
+            await self.client.set(COUNT_KEY, 0)
 
     async def dead_letter(self, entry_id: str, job: dict, reason: str) -> None:
         await self.client.xadd(
@@ -137,6 +153,8 @@ class RedisStreamQueue:
         return await self.client.xlen(STREAM_KEY)
 
     async def reconcile(self) -> int:
+        # Called at startup: the entries still in the stream are the truth, and
+        # the admission counter follows them.
         depth = await self.client.xlen(STREAM_KEY)
         await self.client.set(COUNT_KEY, depth)
         return depth
