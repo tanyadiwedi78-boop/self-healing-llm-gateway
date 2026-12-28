@@ -31,7 +31,8 @@ def check_size(body):
     if len(body.messages) > settings.max_messages:
         raise RequestTooLargeError(f"Too many messages (max {settings.max_messages}).")
 
-    total_chars = sum(len(message.content) for message in body.messages)
+    # A tool message may carry no text at all, only the result of a call.
+    total_chars = sum(len(message.content or "") for message in body.messages)
     if total_chars > settings.max_request_chars:
         raise RequestTooLargeError(f"Request too large (max {settings.max_request_chars} characters).")
 

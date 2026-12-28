@@ -355,9 +355,46 @@ What this does not prove: a real provider dropping a real connection mid-token (
 
 ---
 
+## 16a. A stream breaks during a tool call
+
+**What an application sees without a gateway:** half a JSON tool call, then a broken connection. The application either runs a truncated call or crashes trying to parse it, and the retry produces a second, different call.
+
+**What the gateway does:** a tool-call request is buffered until one provider has finished the call, so a break has nothing to un-send. The partial call is thrown away and the next provider is asked with the original request. The caller receives exactly one call, with `finish_reason: tool_calls`, and its arguments parse. A provider that finishes with arguments that are not valid JSON is treated as failed, not believed.
+
+**Reproduce:** the mock streams a tool call's arguments in three fragments. Start the app with a launcher that drops the first provider's stream:
+
+```
+# launcher.py
+from app.providers import mock
+mock.set_behavior("gemini", drop_after=2)
+from app.main import app  # noqa: E402
+```
+
+```
+ENABLE_MOCK_PROVIDER=true REQUEST_CLASS_PREFERENCES='{"interactive":["gemini","openrouter"],"deferrable":["gemini","openrouter"]}' \
+  uvicorn launcher:app --port 8099
+```
+
+```
+curl -N -X POST http://127.0.0.1:8099/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" -H "X-Feature: agent" \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"weather in Lucknow?"}],"stream":true,
+       "tools":[{"type":"function","function":{"name":"get_weather",
+         "parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}'
+```
+
+What comes back: no tool-call delta until the second provider finishes, then one delta carrying `{"index":0,"id":"call_openrouter_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\": \"Lucknow\"}"}}`, then a metadata chunk with `attempts: ["gemini:connection_error"]`, `tool_call_restarts: 1`, `provider: "openrouter"`.
+
+**Proved by:** `tests/unit/test_tool_calls.py`.
+
+What this does not prove: a real provider dropping a real connection in the middle of a streamed tool call. The merge and restart logic is the same code a real provider's fragments go through, and the passthrough is exercised against the mock, but the network break itself is injected.
+
+---
+
 ## 17. What the metrics show
 
-`GET /metrics` carries one series per fact a chaos run needs: `gateway_requests_total{provider, request_class, status}`, `gateway_errors_total{provider, error_type}`, `gateway_fallbacks_total{request_class}`, `gateway_breaker_opens_total{provider}`, `gateway_breaker_state{provider}` (0 closed, 1 half open, 2 open), `gateway_latency_ms{provider, request_class}` as a histogram, `gateway_cost_usd_total{tenant, feature}`, `gateway_queue_depth`, `gateway_queue_enqueued_total`, `gateway_queue_drained_total`, `gateway_queue_dropped_total{reason}`, `gateway_idempotent_replays_total`, and `gateway_budget_refusals_total{tenant}`.
+`GET /metrics` carries one series per fact a chaos run needs: `gateway_requests_total{provider, request_class, status}`, `gateway_errors_total{provider, error_type}`, `gateway_fallbacks_total{request_class}`, `gateway_breaker_opens_total{provider}`, `gateway_breaker_state{provider}` (0 closed, 1 half open, 2 open), `gateway_latency_ms{provider, request_class}` as a histogram, `gateway_cost_usd_total{tenant, feature}`, `gateway_queue_depth`, `gateway_queue_enqueued_total`, `gateway_queue_drained_total`, `gateway_queue_dropped_total{reason}`, `gateway_idempotent_replays_total`, `gateway_budget_refusals_total{tenant}`, and `gateway_tool_call_restarts_total{provider}`.
 
 p50 and p95 come from the histogram:
 

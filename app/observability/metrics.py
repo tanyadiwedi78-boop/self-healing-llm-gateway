@@ -83,6 +83,12 @@ BUDGET_REFUSALS = Counter(
     ["tenant"],
 )
 
+TOOL_CALL_RESTARTS = Counter(
+    "gateway_tool_call_restarts_total",
+    "A streamed tool call thrown away and started again on the next provider.",
+    ["provider"],
+)
+
 STATE_VALUES = {"closed": 0, "half_open": 1, "open": 2}
 
 
@@ -136,3 +142,7 @@ def record_idempotent_replay() -> None:
 
 def record_budget_refusal(tenant: str) -> None:
     BUDGET_REFUSALS.labels(tenant=tenant).inc()
+
+
+def record_tool_call_restart(provider: str) -> None:
+    TOOL_CALL_RESTARTS.labels(provider=provider).inc()

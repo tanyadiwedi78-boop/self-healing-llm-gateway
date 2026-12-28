@@ -157,6 +157,14 @@ class Settings(BaseSettings):
         description="Budget for a tenant that has none in tenants.json. 0 means no limit.",
     )
 
+    # ---------- Streaming ----------
+    stream_include_usage: bool = Field(
+        default=True,
+        description="Ask providers for their own token counts on the final stream chunk. "
+        "A provider that does not support it drops the parameter, and the gateway "
+        "reports an estimate it labels as one.",
+    )
+
     # ---------- Idempotency ----------
     idempotency_ttl_seconds: int = Field(
         default=86_400,

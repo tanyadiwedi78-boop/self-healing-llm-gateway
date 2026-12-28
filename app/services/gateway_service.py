@@ -74,7 +74,7 @@ def build_response(result, meta, attempts, start):
         model=result.model,
         choices=[
             ChoiceResponse(
-                message=ChatMessageResponse(content=result.content),
+                message=ChatMessageResponse(content=result.content or None, tool_calls=result.tool_calls),
                 finish_reason=result.finish_reason,
             )
         ],

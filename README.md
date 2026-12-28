@@ -74,6 +74,9 @@ Every row says what the gateway does today and which test proves it. A row that 
 | A second worker sees the same state | Breaker state and the health window live in Redis, and every transition is one transaction, so two workers cannot both take the single probe. | `tests/unit/test_health_store.py::test_two_workers_cannot_both_take_the_single_probe`, `::test_a_restarted_process_still_sees_an_open_breaker` |
 | An unfunded provider is in the chain | A 402 or quota error is classified as unfunded: never retried, never counted against the provider's health, and it skips to the next provider instead of ending the request. | `tests/unit/test_chat_router.py::test_an_unfunded_provider_is_skipped_and_the_chain_continues` |
 | A stream breaks mid-answer | The tokens already sent stay sent, so the next provider is asked to continue from that text with the partial answer in the conversation and an instruction not to repeat it. The caller sees one continuous answer, and the final metadata chunk reports the provider that finished and what was tried before it. Measured with a real provider: two real tokens arrived, the stream broke, the mock finished the answer, and nothing was repeated. | `tests/unit/test_streaming.py`, `tests/unit/test_chaos_drop.py` |
+| A stream breaks during a tool call | A tool call is not continued, it is restarted. Fragments are held until one provider has finished the call, so a break throws the partial call away and the next provider starts the same call from the original request. The caller gets one complete call whose arguments parse, never a fragment and never a merged object. | `tests/unit/test_tool_calls.py::test_a_break_during_a_tool_call_stream_restarts_on_the_next_provider`, `::test_no_part_of_the_broken_call_reaches_the_caller` |
+| An agent sends a tool result back | The conversation keeps its shape: an assistant message with `tool_calls`, then a `tool` message addressed by `tool_call_id`, both passed to the provider unchanged. Tools and `tool_choice` reach the provider as the caller wrote them. | `tests/unit/test_tool_calls.py::test_a_tool_result_round_trip_reaches_the_provider` |
+| A provider returns a tool call whose arguments are not JSON | It is treated as a provider failure, recorded against its health, and the next provider is asked. A caller that runs tools must never be handed arguments that do not parse. | `tests/unit/test_tool_calls.py::test_a_provider_that_sends_broken_json_is_not_believed` |
 | A retry after a write | A request with an `Idempotency-Key` claims the key before anything is sent. A repeat returns the stored answer with `X-Idempotency-Replay: true` and never reaches a provider, so a retry cannot repeat a side effect. | `tests/unit/test_idempotency.py::test_the_same_key_twice_makes_one_provider_call` |
 | A duplicate idempotency key | The same key with a different body is a `422 idempotency_key_reused`, not a replay of an answer to a different question. A duplicate while the first is still running gets `409`. Keys are scoped per tenant, so two tenants cannot collide. | `tests/unit/test_idempotency.py` |
 | A tenant over budget | Cost is added to the tenant's spend after every answered request, and the budget is checked before the next one is sent. Over budget answers `429 budget_exceeded` with no provider call, and one tenant running out does not touch another. | `tests/unit/test_budgets.py` |
@@ -105,7 +108,7 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions \
 
 ## Status
 
-Built and tested: request path, tenant auth, metadata, deadlines, retries with backoff and jitter, provider fallback, per class routing, Redis health window, circuit breaker with half open probes and stated recovery, idempotency keys, the deferrable queue with result collection, per tenant budgets, streaming with mid-stream continuation, chaos injection, Prometheus metrics, per provider pricing, and a concurrent load test.
+Built and tested: request path, tenant auth, metadata, deadlines, retries with backoff and jitter, provider fallback, per class routing, Redis health window, circuit breaker with half open probes and stated recovery, idempotency keys, the deferrable queue with result collection, per tenant budgets, streaming with mid-stream continuation, tool calls with restart-on-break, chaos injection, Prometheus metrics, per provider pricing, and a concurrent load test.
 
 Next: the ninety second demo recording, and hedging after that.
 
@@ -134,6 +137,30 @@ Not proven:
 - A real provider obeying the continuation instruction instead of repeating itself. The mock obeys it because it is written to; a real model might not.
 - Usage and cost for a stream, which are estimated from text length until a provider reports real token counts.
 
+## Agent traffic: tool calls restart, prose continues
+
+Agent traffic is not chat traffic. A chat answer is prose, and prose can be continued: the next provider reads what is already written and writes the rest. A tool call is a JSON object that will be executed, and half of one is not a prefix of anything. Appending a second provider's arguments to it produces either invalid JSON or, worse, valid JSON that nobody wrote.
+
+So the gateway treats the two differently, and the split is in `app/services/stream_service.py`:
+
+- **Prose** keeps the continuation path described above.
+- **A tool-call request** (`tools` present) buffers every fragment until one provider has finished the call. Nothing reaches the caller before that, so a break has nothing to un-send. The partial call is discarded, the next provider is asked with the original request, and the caller receives exactly one complete call. If the arguments do not parse as JSON, the call is not passed on at all: the provider is treated as failed and the next one is asked.
+
+Measured on the mock, which streams the arguments in three fragments and drops at a chosen one:
+
+| Scenario | What the caller got | Metadata |
+|---|---|---|
+| Tool call, first provider healthy | one call, `{"city": "Lucknow", "days": 1}`, `finish_reason: tool_calls` | `provider: a` |
+| Tool call, first provider drops after 2 deltas | one call from the second provider, arguments parse, `{` appears once | `attempts: ["a:connection_error"]`, `tool_call_restarts: 1`, `provider: b` |
+| Tool call, first provider sends arguments that are not JSON | one call from the second provider | `attempts: ["a:invalid_tool_json"]` |
+| Prose, first provider drops after 2 deltas | one continuous answer, no repeated text | `attempts: ["a:connection_error"]`, no restart count |
+
+The restart count is exposed as `gateway_tool_call_restarts_total{provider}` so a run can show how often a provider broke in the middle of an agent turn.
+
+Six of the eight tests in `tests/unit/test_tool_calls.py` fail on `step10-deadline-and-drop`, which has no tool path at all, so the file is not restating behaviour that already existed.
+
+What is not proven: a real provider dropping a connection in the middle of a streamed tool call. The passthrough itself is exercised against the mock, and the argument-fragment merge is the same code a real provider's fragments go through.
+
 ## Known trade-offs
 
 - The chat endpoint does not declare a `response_model`. A deferrable request can answer `202` with a queue acknowledgement instead of a completion, so an accurate schema would be a union, and a tight schema that describes only the happy path would lie. Loose beats wrong for now.
@@ -143,6 +170,8 @@ Not proven:
 - The deadline is split across the providers still to be tried, so with several candidates left an attempt gets less than the provider's own timeout. A provider that would have answered in five seconds against a twelve second deadline gets six, not twelve, when one other candidate is behind it. That is the price of never handing the last provider an empty budget.
 - The model ids in `config.py` are unverified against the live providers. Prices come from the published pages recorded in `pricing.json`.
 - Streaming continuation is proven against the mock and against an injected drop, not against a real provider connection. The section above says exactly which parts.
+- A tool-call stream is atomic by design: the caller gets nothing until the whole call has arrived, so the time to the first byte of a tool call is the whole call's latency. That is the price of never handing an application half a JSON object. A caller that wants token-by-token prose and tool calls in the same response is not served by this.
+- A tool-call restart re-runs the call on the next provider, so the work the first provider did is lost rather than resumed. For an agent that is the right trade: a resumed tool call is a corrupted one.
 - Hedged requests are described in `architecture.md` and not built. They are the next optimisation after the chaos endpoint, since hedging roughly doubles spend and needs the cost budget first.
 
 ## Metrics

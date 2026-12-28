@@ -4,7 +4,8 @@ import time
 import litellm
 
 from app.core import exceptions as errors
-from app.providers.models import CallResult, Provider
+from app.core.config import get_settings
+from app.providers.models import CallResult, Provider, StreamDelta
 from app.schemas.requests import ChatRequest
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,60 @@ def convert_error(exc: Exception, provider_name: str, api_key: str = "") -> erro
     return errors.ProviderError(message, provider=provider_name)
 
 
+def tool_payload(request: ChatRequest):
+    """The tools in the shape a provider expects, or None when the caller sent none."""
+    if not request.tools:
+        return None
+    return [tool.model_dump(exclude_none=True) for tool in request.tools]
+
+
+def as_dict(value) -> dict:
+    """A provider object as a plain dict, whichever SDK type it arrived in."""
+    if isinstance(value, dict):
+        return value
+    if hasattr(value, "model_dump"):
+        return value.model_dump(exclude_none=True)
+    return dict(value)
+
+
+def normalise_tool_call(index: int, call) -> dict:
+    data = as_dict(call)
+    function = data.get("function") or {}
+    return {
+        "index": index,
+        "id": data.get("id") or f"call_{index}",
+        "type": data.get("type") or "function",
+        "function": {
+            "name": function.get("name") or "",
+            "arguments": function.get("arguments") or "",
+        },
+    }
+
+
+def usage_dict(usage) -> dict | None:
+    """Token counts from a provider usage object, in one shape for the gateway."""
+    if usage is None:
+        return None
+    data = as_dict(usage)
+    prompt = data.get("prompt_tokens") or data.get("input_tokens") or 0
+    completion = data.get("completion_tokens") or data.get("output_tokens") or 0
+    if not prompt and not completion:
+        return None
+    return {"prompt_tokens": int(prompt), "completion_tokens": int(completion)}
+
+
+def request_options(request: ChatRequest, max_tokens: int) -> dict:
+    options = {"max_tokens": max_tokens}
+    if request.temperature is not None:
+        options["temperature"] = request.temperature
+    tools = tool_payload(request)
+    if tools:
+        options["tools"] = tools
+        if request.tool_choice is not None:
+            options["tool_choice"] = request.tool_choice
+    return options
+
+
 async def call_provider(
     provider: Provider,
     request: ChatRequest,
@@ -74,12 +129,8 @@ async def call_provider(
     timeout = timeout_seconds if timeout_seconds is not None else provider.timeout_seconds
 
     api_key = provider.api_key.get_secret_value()   
-    messages = [message.model_dump() for message in request.messages]
-
-    # Only send options the client actually set
-    options = {"max_tokens": max_tokens}
-    if request.temperature is not None:
-        options["temperature"] = request.temperature
+    messages = [message.model_dump(exclude_none=True) for message in request.messages]
+    options = request_options(request, max_tokens)
 
     start = time.perf_counter()
     try:
@@ -109,11 +160,14 @@ async def call_provider(
 
     choice = response.choices[0]
     usage = response.usage
+    raw_calls = getattr(choice.message, "tool_calls", None) or []
 
     result = CallResult(
         provider=provider.name,
         model=provider.model,
         content=choice.message.content or "",
+        # An agent turn: the model asked for a tool instead of writing an answer.
+        tool_calls=[normalise_tool_call(i, call) for i, call in enumerate(raw_calls)] or None,
         finish_reason=choice.finish_reason,
         prompt_tokens=(usage.prompt_tokens or 0) if usage else 0,
         completion_tokens=(usage.completion_tokens or 0) if usage else 0,
@@ -122,7 +176,8 @@ async def call_provider(
 
     logger.info(
         f"provider_call_ok provider={provider.name} latency_ms={latency_ms:.0f} "
-        f"tokens={result.prompt_tokens}+{result.completion_tokens}"
+        f"tokens={result.prompt_tokens}+{result.completion_tokens} "
+        f"tool_calls={len(result.tool_calls or [])}"
     )
     return result
 
@@ -132,20 +187,23 @@ async def stream_provider(
     max_tokens: int,
     timeout_seconds: float | None = None,
 ):
-    """Yield text deltas from a real provider.
+    """Yield deltas from a real provider: text, tool-call fragments, usage.
 
     A failure in the middle of the stream surfaces as a GatewayError from the
     loop, exactly like a failure before the first token, so the caller can
-    continue on another provider with whatever text it already has.
+    continue on another provider with whatever it already has.
     """
     timeout = timeout_seconds if timeout_seconds is not None else provider.timeout_seconds
 
     api_key = provider.api_key.get_secret_value()
-    messages = [message.model_dump() for message in request.messages]
+    messages = [message.model_dump(exclude_none=True) for message in request.messages]
 
-    options = {"max_tokens": max_tokens}
-    if request.temperature is not None:
-        options["temperature"] = request.temperature
+    options = request_options(request, max_tokens)
+    # Ask for the provider's own token counts on the final chunk. Providers that
+    # do not support it have the parameter dropped by litellm.drop_params above,
+    # and the gateway then reports an estimate it labels as one.
+    if get_settings().stream_include_usage:
+        options["stream_options"] = {"include_usage": True}
 
     try:
         response = await litellm.acompletion(
@@ -159,13 +217,24 @@ async def stream_provider(
         )
 
         async for part in response:
-            choices = getattr(part, "choices", None)
+            usage = usage_dict(getattr(part, "usage", None))
+            choices = getattr(part, "choices", None) or []
             if not choices:
+                if usage is not None:
+                    yield StreamDelta(usage=usage)
                 continue
-            delta = getattr(choices[0], "delta", None)
+
+            choice = choices[0]
+            delta = getattr(choice, "delta", None)
             text = getattr(delta, "content", None) if delta is not None else None
-            if text:
-                yield text
+            calls = getattr(delta, "tool_calls", None) if delta is not None else None
+
+            yield StreamDelta(
+                content=text or "",
+                tool_calls=[as_dict(call) for call in (calls or [])],
+                usage=usage,
+                finish_reason=getattr(choice, "finish_reason", None),
+            )
 
     except Exception as exc:
         error = convert_error(exc, provider.name, api_key)

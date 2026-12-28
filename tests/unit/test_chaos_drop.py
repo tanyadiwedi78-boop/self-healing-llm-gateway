@@ -32,12 +32,12 @@ def chaos_on(monkeypatch):
 
 
 async def collect():
-    """Drain one stream, returning the deltas that arrived and the error, if any."""
+    """Drain one stream, returning the text that arrived and the error, if any."""
     seen = []
     error = None
     try:
         async for delta in caller.stream(PROVIDER, REQUEST, 10, 5):
-            seen.append(delta)
+            seen.append(delta.content)
     except GatewayError as caught:
         error = caught
     return seen, error

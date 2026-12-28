@@ -4,6 +4,8 @@ from pydantic import BaseModel, Field
 class ChatMessageResponse(BaseModel):
     role: str = "assistant"
     content: str | None = None
+    # An agent turn: the tool calls the model asked for instead of an answer.
+    tool_calls: list[dict] | None = None
 
 
 class ChoiceResponse(BaseModel):

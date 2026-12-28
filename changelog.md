@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased] - 2026-10-15
 
+### Agent traffic: tool calls restart instead of continuing (2026-12-28, branch `step11-tool-calls`)
+
+The gateway only understood prose. An agent sends `tools`, gets back a tool call, and sends the tool's result as a `tool` message addressed by `tool_call_id`; none of that survived the request schema, so a tool call was silently dropped at the edge.
+
+- Tools, `tool_choice`, `tool_calls` and tool-result messages now pass through to the provider and back out to the caller unchanged.
+- A streamed tool call is buffered until one provider finishes it. A break throws the partial call away and the next provider starts the same call from the original request, so the caller can never receive a fragment, a stitched object, or a call whose arguments do not parse.
+- Prose keeps the continuation behaviour: nothing about the streaming path changed for a request without tools.
+- A provider whose arguments are not valid JSON is treated as failed and recorded against its health, rather than believed.
+- `gateway_tool_call_restarts_total{provider}` counts restarts.
+
+Eight tests in `tests/unit/test_tool_calls.py`; six of them fail on `step10-deadline-and-drop`. Suite 148 → 156.
+
+
 ### Fixed after a run against a real provider (2026-12-28)
 
 A run with one real provider (Gemini, free tier) and the mock as the second found two defects that no mock run had reached.
