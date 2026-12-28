@@ -18,6 +18,7 @@ from app.core.config import get_settings
 from app.core.exceptions import GatewayError
 from app.observability import metrics
 from app.queue import deferrable
+from app.resilience import retry
 from app.schemas.metadata import RequestMetadata
 from app.schemas.requests import ChatRequest
 from app.services import gateway_service
@@ -25,8 +26,24 @@ from app.services import gateway_service
 logger = logging.getLogger(__name__)
 
 
+def retry_delay(attempts: int) -> float:
+    """How long a failed job waits before its next attempt.
+
+    The same jittered backoff the provider retries use, with the job's own
+    attempt count as the exponent, so the second wait is longer than the first
+    and two workers that failed together do not come back together. The cap
+    keeps a long outage from parking work past its own maximum age.
+    """
+    settings = get_settings()
+    return retry.backoff_seconds(
+        attempts,
+        settings.retry_base_delay_seconds,
+        settings.retry_max_delay_seconds,
+    )
+
+
 def split(entry):
-    """(entry_id, job) from a stream queue, or (None, job) from the list one."""
+    """(entry_id, job) from a stream queue, or (None, job) from the in memory one."""
     if entry is None:
         return None, None
     if isinstance(entry, tuple):
@@ -37,6 +54,16 @@ def split(entry):
 async def acknowledge(store, entry_id):
     if entry_id is not None and hasattr(store, "ack"):
         await store.ack(entry_id)
+
+
+async def give_up(store, entry_id, job, reason: str) -> None:
+    """Stop trying: dead letter the entry, and tell the caller why."""
+    await store.dead_letter(entry_id, job, reason)
+    metrics.record_queue_dropped(reason)
+    await store.record_result(
+        job["request_id"],
+        {"status": "dropped", "reason": reason, "tenant": job["tenant"]},
+    )
 
 
 async def claim(store, job, takeover: bool = False):
@@ -74,19 +101,19 @@ async def drain_once() -> int:
     if job is None:
         return 0
 
-    # A job that has been delivered too many times is not a slow job, it is a
+    # A job that has been attempted too many times is not a slow job, it is a
     # poison job. It goes to the dead letter stream instead of looping forever.
+    # The count travels in the job because a retry is re-added as a new entry,
+    # which the stream counts as a first delivery; a stream delivery count above
+    # one means a worker died holding the entry, so that attempt counts too.
+    attempts = int(job.get("attempts", 0))
     deliveries = 1
     if entry_id is not None and hasattr(store, "deliveries"):
         deliveries = await store.deliveries(entry_id)
-        if deliveries > settings.queue_max_deliveries:
-            await store.dead_letter(entry_id, job, "too_many_deliveries")
-            metrics.record_queue_dropped("too_many_deliveries")
-            await store.record_result(
-                job["request_id"],
-                {"status": "dropped", "reason": "too_many_deliveries", "tenant": job["tenant"]},
-            )
-            return 1
+        attempts = max(attempts, deliveries - 1)
+    if entry_id is not None and attempts >= settings.queue_max_deliveries:
+        await give_up(store, entry_id, job, "too_many_deliveries")
+        return 1
 
     if deferrable.is_expired(job):
         # Serving this now would answer a question nobody is waiting for.
@@ -114,9 +141,28 @@ async def drain_once() -> int:
     try:
         result = await gateway_service.handle_chat(body, meta)
     except GatewayError as error:
-        # Still no provider. Leave the entry unacknowledged: it stays pending and
-        # another consumer, or this one later, claims it again.
-        logger.info(f"queue_still_waiting request_id={job['request_id']} reason={error.error_type}")
+        # Still no provider. The job is not lost: it goes back with a wait of its
+        # own, longer after every attempt, instead of being retried on every poll.
+        attempts += 1
+        if entry_id is not None and attempts >= settings.queue_max_deliveries:
+            await give_up(store, entry_id, job, "too_many_deliveries")
+            return 1
+
+        if not hasattr(store, "schedule_retry"):
+            logger.info(f"queue_still_waiting request_id={job['request_id']} reason={error.error_type}")
+            return 0
+
+        job["attempts"] = attempts
+        delay = retry_delay(attempts - 1)
+        await store.schedule_retry(job, delay)
+        # The claim goes back before the entry does, so a crash between the two
+        # leaves a job whose next attempt can claim it rather than a dead one.
+        await store.release_job(job["request_id"])
+        await acknowledge(store, entry_id)
+        logger.info(
+            f"queue_retry_scheduled request_id={job['request_id']} attempt={attempts} "
+            f"delay_ms={delay * 1000:.0f} error_type={error.error_type}"
+        )
         return 0
 
     payload = {"status": "done", "tenant": job["tenant"], "payload": result.model_dump(mode="json")}

@@ -53,6 +53,15 @@ def test_backoff_grows_with_the_attempt():
     assert ceiling_fourth > ceiling_first
 
 
+def test_a_later_attempt_never_waits_less_than_an_earlier_one():
+    # Equal jitter: the fixed half of the wait grows with the attempt, so no
+    # sample of a second wait can be shorter than any sample of the first.
+    first = [retry.backoff_seconds(0, 1.0, 100.0) for _ in range(200)]
+    second = [retry.backoff_seconds(1, 1.0, 100.0) for _ in range(200)]
+
+    assert min(second) >= max(first)
+
+
 def test_only_retryable_errors_are_retried():
     assert retry.is_retryable(RateLimitError("slow down"), 0, 2) is True
     assert retry.is_retryable(ProviderServerError("boom"), 0, 2) is True

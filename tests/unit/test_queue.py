@@ -40,6 +40,9 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("HEALTH_MIN_SAMPLES", "100000")   # no breaker in this test
     monkeypatch.setenv("REQUEST_CLASS_PREFERENCES", '{"interactive": ["mock"], "deferrable": ["mock"]}')
     monkeypatch.setenv("QUEUE_POLL_SECONDS", "0.05")
+    # The queue's own retry wait, kept small so the suite stays fast.
+    monkeypatch.setenv("RETRY_BASE_DELAY_SECONDS", "0.01")
+    monkeypatch.setenv("RETRY_MAX_DELAY_SECONDS", "0.05")
     get_settings.cache_clear()
     health_store._store = None
     deferrable._store = None
@@ -199,3 +202,48 @@ def test_a_finished_job_gives_its_slot_back(monkeypatch):
     assert refused is False
     assert depth == 0
     assert later is True
+
+
+def test_a_failed_job_waits_longer_before_every_retry():
+    # The wait comes from the same jittered backoff the provider retries use,
+    # with the job's attempt count as the exponent. Half of each wait is fixed,
+    # so a second attempt cannot come back sooner than the first one could.
+    first = [worker.retry_delay(0) for _ in range(200)]
+    second = [worker.retry_delay(1) for _ in range(200)]
+    third = [worker.retry_delay(2) for _ in range(200)]
+
+    assert min(second) >= max(first)
+    assert min(third) >= max(second)
+    # Jitter: the waits are not all the same number.
+    assert len(set(first)) > 50
+
+
+def test_a_delayed_retry_is_not_served_before_its_wait_is_over():
+    from fakeredis.aioredis import FakeRedis
+
+    from app.queue.stream_queue import RedisStreamQueue
+
+    store = RedisStreamQueue(FakeRedis(decode_responses=True))
+    job = {"request_id": "req-retry", "tenant": "tenant-a", "feature": "queue", "body": {}}
+
+    async def scenario():
+        await store.ensure_group()
+        await store.push({**job, "attempts": 0})
+        entry_id, _served = await store.pop()
+        await store.ack(entry_id)
+
+        await store.schedule_retry({**job, "attempts": 1}, 0.3)
+        early = await store.pop()
+        waiting = await store.depth()
+
+        await asyncio.sleep(0.35)
+        late = await store.pop()
+        return early, waiting, late
+
+    early, waiting, late = asyncio.run(scenario())
+
+    assert early is None
+    # The waiting job still holds its admission slot and is still counted.
+    assert waiting == 1
+    assert late is not None
+    assert late[1]["attempts"] == 1

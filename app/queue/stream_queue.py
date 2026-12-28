@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 
 STREAM_KEY = "gw:queue:stream"
 DEAD_KEY = "gw:queue:dead"
+# Jobs waiting for their next attempt, scored by the time that attempt is due.
+# A stream cannot deliver an entry later than now, so the wait lives here.
+DELAYED_KEY = "gw:queue:delayed"
 GROUP = "gw-workers"
 # The number of jobs admitted and not yet finished. It is the queue's real
 # depth: a stream keeps every entry it ever held, so its own length counts
@@ -77,6 +80,7 @@ class RedisStreamQueue:
     async def pop(self) -> tuple[str, dict] | None:
         """Take one job: a new entry first, then one abandoned by a dead worker."""
         await self.ensure_group()
+        await self.release_due()
         # Non-blocking on purpose: the worker loop owns the wait, and a blocked
         # XREADGROUP here would sit in front of the reclaim path below.
         entries = await self.client.xreadgroup(
@@ -123,6 +127,24 @@ class RedisStreamQueue:
         await self.ack(entry_id)
         logger.warning(f"queue_dead_lettered request_id={job.get('request_id')} reason={reason}")
 
+    async def schedule_retry(self, job: dict, delay_seconds: float) -> float:
+        """Hold a job until its next attempt is due, and return that time."""
+        due_at = time.time() + delay_seconds
+        await self.client.zadd(DELAYED_KEY, {json.dumps(job): due_at})
+        return due_at
+
+    async def release_due(self) -> int:
+        """Move every delayed job whose wait is over back into the stream."""
+        due = await self.client.zrangebyscore(DELAYED_KEY, 0, time.time())
+        released = 0
+        for raw in due:
+            # Removing the member is the lock: two consumers can see the same due
+            # job, and only the one whose ZREM removed it may add it back.
+            if await self.client.zrem(DELAYED_KEY, raw):
+                await self.client.xadd(STREAM_KEY, {"job": raw})
+                released += 1
+        return released
+
     async def claim_job(self, request_id: str, payload: dict, takeover: bool = False) -> bool:
         """Claim this job's effect. False means somebody already has it.
 
@@ -142,6 +164,10 @@ class RedisStreamQueue:
         raw = await self.client.get(job_key(request_id))
         return json.loads(raw) if raw else None
 
+    async def release_job(self, request_id: str) -> None:
+        """Give up a job's claim, so its next attempt can take it."""
+        await self.client.delete(job_key(request_id))
+
     async def finish_job(self, request_id: str, payload: dict) -> None:
         await self.client.set(
             job_key(request_id),
@@ -150,12 +176,14 @@ class RedisStreamQueue:
         )
 
     async def depth(self) -> int:
-        return await self.client.xlen(STREAM_KEY)
+        waiting = await self.client.xlen(STREAM_KEY)
+        delayed = await self.client.zcard(DELAYED_KEY)
+        return waiting + delayed
 
     async def reconcile(self) -> int:
-        # Called at startup: the entries still in the stream are the truth, and
-        # the admission counter follows them.
-        depth = await self.client.xlen(STREAM_KEY)
+        # Called at startup: the work still held is the truth, and the admission
+        # counter follows it.
+        depth = await self.depth()
         await self.client.set(COUNT_KEY, depth)
         return depth
 

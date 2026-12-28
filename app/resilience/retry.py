@@ -37,10 +37,13 @@ def remaining_seconds(deadline_at: float) -> float:
 
 
 def backoff_seconds(attempt: int, base_seconds: float, cap_seconds: float) -> float:
-    # Full jitter. Without it every client that failed at the same moment
-    # comes back at the same moment and the provider gets a second spike.
+    # Equal jitter: half the wait is fixed and half is random. The fixed half is
+    # what makes every attempt wait longer than the one before it; the random
+    # half is what stops every client that failed at the same moment from coming
+    # back at the same moment and handing the provider a second spike. Full
+    # jitter (0 to the ceiling) would let a second attempt fire immediately.
     ceiling = min(cap_seconds, base_seconds * (2**attempt))
-    return random.uniform(0, ceiling)
+    return random.uniform(ceiling / 2, ceiling)
 
 
 def is_retryable(error: Exception, attempt: int, max_retries: int) -> bool:

@@ -106,6 +106,9 @@ def build_job(body, meta) -> dict:
         "tenant": meta.tenant_id,
         "feature": meta.feature,
         "enqueued_at": int(time.time()),
+        # How many times the queue has already tried to serve this job. It
+        # travels with the job because a retry is a new stream entry.
+        "attempts": 0,
         "body": body.model_dump(mode="json"),
     }
 
