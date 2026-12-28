@@ -203,6 +203,16 @@ class Settings(BaseSettings):
     )
     queue_poll_seconds: float = Field(default=1.0)
     queue_result_ttl_seconds: int = Field(default=3600)
+    queue_claim_idle_ms: int = Field(
+        default=30_000,
+        description="How long an entry may sit in a consumer's pending list before "
+        "another consumer may claim it, which is how a dead worker's job comes back.",
+    )
+    queue_max_deliveries: int = Field(
+        default=3,
+        description="Deliveries after which a job goes to the dead letter stream "
+        "instead of being reclaimed forever.",
+    )
 
     # ---------- Retry ----------
     max_retries: int = Field(

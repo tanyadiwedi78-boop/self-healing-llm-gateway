@@ -1,0 +1,151 @@
+"""A Redis Stream queue that survives a dead consumer.
+
+The list queue lost a job when a worker died after taking it. A stream keeps
+every taken entry in the group's pending list until it is acknowledged, so a
+consumer that dies holding one leaves it recoverable: another consumer's
+XAUTOCLAIM picks it up after an idle threshold, and the delivery count is what
+stops a poison job from being reclaimed forever.
+
+See docs/queue-at-least-once.md for the idempotency decision this depends on.
+"""
+
+import json
+import logging
+import os
+import socket
+import time
+
+from app.core.config import get_settings
+from app.storage import redis_client
+
+logger = logging.getLogger(__name__)
+
+STREAM_KEY = "gw:queue:stream"
+DEAD_KEY = "gw:queue:dead"
+GROUP = "gw-workers"
+COUNT_KEY = "gw:queue:count"
+
+
+def result_key(request_id: str) -> str:
+    return f"gw:result:{request_id}"
+
+
+def job_key(request_id: str) -> str:
+    # One job, one effect, however many times it is delivered.
+    return f"gw:job:{request_id}"
+
+
+def field(fields: dict, name: str):
+    """A stream field, whichever way the client hands the keys back."""
+    return fields.get(name) or fields.get(name.encode())
+
+
+def consumer_name() -> str:
+    return f"{socket.gethostname()}:{os.getpid()}"
+
+
+class RedisStreamQueue:
+    backend = "redis-stream"
+
+    def __init__(self, client=None):
+        self.client = client or redis_client.get_client()
+        self.consumer = consumer_name()
+
+    async def ensure_group(self) -> None:
+        try:
+            await self.client.xgroup_create(STREAM_KEY, GROUP, id="0", mkstream=True)
+        except Exception as error:
+            if "BUSYGROUP" not in str(error):
+                raise
+
+    async def push(self, job: dict) -> bool:
+        depth = await self.client.xlen(STREAM_KEY)
+        if depth >= get_settings().queue_max_depth:
+            return False
+        await self.client.xadd(STREAM_KEY, {"job": json.dumps(job)})
+        return True
+
+    async def push_front(self, job: dict) -> None:
+        # A stream has no front. A retried job goes to the tail, which is the
+        # price of never losing it.
+        await self.client.xadd(STREAM_KEY, {"job": json.dumps(job)})
+
+    async def pop(self) -> tuple[str, dict] | None:
+        """Take one job: a new entry first, then one abandoned by a dead worker."""
+        await self.ensure_group()
+        # Non-blocking on purpose: the worker loop owns the wait, and a blocked
+        # XREADGROUP here would sit in front of the reclaim path below.
+        entries = await self.client.xreadgroup(
+            GROUP, self.consumer, {STREAM_KEY: ">"}, count=1
+        )
+        if entries:
+            entry_id, entry_fields = entries[0][1][0]
+            return entry_id, json.loads(field(entry_fields, "job"))
+
+        # Nothing new. Take back an entry another consumer left pending.
+        idle = get_settings().queue_claim_idle_ms
+        claimed = await self.client.xautoclaim(
+            STREAM_KEY, GROUP, self.consumer, min_idle_time=idle, start_id="0-0", count=1
+        )
+        if claimed and claimed[1]:
+            entry_id, entry_fields = claimed[1][0]
+            return entry_id, json.loads(field(entry_fields, "job"))
+        return None
+
+    async def deliveries(self, entry_id: str) -> int:
+        pending = await self.client.xpending_range(STREAM_KEY, GROUP, entry_id, entry_id, 1)
+        return int(pending[0]["times_delivered"]) if pending else 1
+
+    async def ack(self, entry_id: str) -> None:
+        await self.client.xack(STREAM_KEY, GROUP, entry_id)
+
+    async def dead_letter(self, entry_id: str, job: dict, reason: str) -> None:
+        await self.client.xadd(
+            DEAD_KEY,
+            {"job": json.dumps(job), "reason": reason, "at": str(int(time.time()))},
+        )
+        await self.ack(entry_id)
+        logger.warning(f"queue_dead_lettered request_id={job.get('request_id')} reason={reason}")
+
+    async def claim_job(self, request_id: str, payload: dict) -> bool:
+        """Claim this job's effect. False means somebody already has it."""
+        won = await self.client.set(
+            job_key(request_id),
+            json.dumps(payload),
+            nx=True,
+            ex=get_settings().idempotency_ttl_seconds,
+        )
+        return bool(won)
+
+    async def job_state(self, request_id: str) -> dict | None:
+        raw = await self.client.get(job_key(request_id))
+        return json.loads(raw) if raw else None
+
+    async def finish_job(self, request_id: str, payload: dict) -> None:
+        await self.client.set(
+            job_key(request_id),
+            json.dumps(payload),
+            ex=get_settings().idempotency_ttl_seconds,
+        )
+
+    async def depth(self) -> int:
+        return await self.client.xlen(STREAM_KEY)
+
+    async def reconcile(self) -> int:
+        depth = await self.client.xlen(STREAM_KEY)
+        await self.client.set(COUNT_KEY, depth)
+        return depth
+
+    async def record_result(self, request_id: str, payload: dict) -> None:
+        await self.client.set(
+            result_key(request_id),
+            json.dumps(payload),
+            ex=get_settings().queue_result_ttl_seconds,
+        )
+
+    async def get_result(self, request_id: str) -> dict | None:
+        raw = await self.client.get(result_key(request_id))
+        return json.loads(raw) if raw else None
+
+    async def close(self) -> None:
+        return None
