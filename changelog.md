@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased] - 2026-10-15
 
+### The deferrable queue is a Redis Stream now (2026-12-28, branch `step18-queue-wired`)
+
+A list queue lost the job with the worker: `LPOP` takes it, and a process that dies holding it leaves nothing behind. The queue is now a Redis Stream with a consumer group, and the guarantee is at-least-once.
+
+- `XADD` on admit, `XREADGROUP` to take, `XACK` only after the result is recorded, `XAUTOCLAIM` to claim an entry a dead consumer left pending after `QUEUE_CLAIM_IDLE_MS`.
+- Every job carries its own key, `gw:job:{request_id}`, claimed with `SET NX` before `handle_chat`. A second delivery replays the stored result; a redelivered entry takes the claim over, because the idle window is the lease.
+- Past `QUEUE_MAX_DELIVERIES` a job goes to `gw:queue:dead` with a reason and is acknowledged, so a poison job cannot loop.
+- Proven in the request path, not in isolation: two real gateway processes share one real Redis. The first takes a job and is killed while holding it; the second claims the entry and the caller's `GET /v1/requests/{id}` answers `200` with the completion instead of `404`. A job delivered twice bills the provider once, counted in Redis across processes.
+
+Suite 184 → 186.
+
+
 ### Load test with an injected outage (2026-12-28, branch `step16-load-outage`)
 
 `scripts/load_run.py` runs four phases of the same traffic through the real gateway and a real Redis: baseline, one provider returning 5xx, every provider returning 5xx, then a clean gateway once the fault is cleared. Each phase starts from a flushed Redis and a fresh process, so a phase measures its own fault.

@@ -15,6 +15,7 @@ import logging
 import time
 
 from app.core.config import get_settings
+from app.queue.stream_queue import RedisStreamQueue
 from app.storage import redis_client
 
 logger = logging.getLogger(__name__)
@@ -146,8 +147,8 @@ async def init_store() -> None:
         _store = MemoryQueue()
         return
 
-    logger.info("queue_store=redis")
-    _store = RedisQueue()
+    logger.info("queue_store=redis-stream")
+    _store = RedisStreamQueue()
     # The list is the truth at startup; the admission counter follows it.
     await _store.reconcile()
 

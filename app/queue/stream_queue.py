@@ -107,12 +107,17 @@ class RedisStreamQueue:
         await self.ack(entry_id)
         logger.warning(f"queue_dead_lettered request_id={job.get('request_id')} reason={reason}")
 
-    async def claim_job(self, request_id: str, payload: dict) -> bool:
-        """Claim this job's effect. False means somebody already has it."""
+    async def claim_job(self, request_id: str, payload: dict, takeover: bool = False) -> bool:
+        """Claim this job's effect. False means somebody already has it.
+
+        A redelivered entry is a lease that expired: the consumer that held it
+        did not acknowledge it within the claim window, so this consumer takes
+        the claim over instead of waiting for a dead worker's key to expire.
+        """
         won = await self.client.set(
             job_key(request_id),
             json.dumps(payload),
-            nx=True,
+            nx=not takeover,
             ex=get_settings().idempotency_ttl_seconds,
         )
         return bool(won)

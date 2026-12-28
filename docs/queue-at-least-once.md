@@ -30,6 +30,11 @@ the caller sees whichever result was written last. The caller's own
 `Idempotency-Key` header cannot cover it: it is optional, it is scoped to a
 different store, and it is not carried into the queued job today.
 
+A redelivered entry is the lease expiring, so the consumer that claims it takes
+the job's key over rather than waiting for a dead worker's key to time out. The
+idle window (`QUEUE_CLAIM_IDLE_MS`) is the lease: nothing acknowledges the entry
+for that long, so the work is treated as abandoned.
+
 The cost is one Redis round trip per job and one key per job for the result TTL.
 That is cheap next to a duplicated provider call.
 
