@@ -80,6 +80,15 @@ Built and tested: request path, tenant auth, metadata, deadlines, retries with b
 
 Next, in order: per tenant budgets, the chaos endpoint and streaming fallback, then the demo recording.
 
+## Known trade-offs
+
+- The chat endpoint does not declare a `response_model`. A deferrable request can answer `202` with a queue acknowledgement instead of a completion, so an accurate schema would be a union, and a tight schema that describes only the happy path would lie. Loose beats wrong for now.
+- The class list is the set a class may use. A newly enabled provider is invisible to every class until it is added to `REQUEST_CLASS_PREFERENCES`, which is deliberate: no silent fallthrough to a provider the class never chose.
+- A queued job is retried once per poll, not with its own backoff. The poll interval is the retry cadence.
+- The concurrent load test runs on the in process store, so it needs no Redis server. A load run against a real Redis, with the pool checked for leaks, belongs with the chaos run.
+- The model ids in `config.py` are unverified against the live providers. Prices come from the published pages recorded in `pricing.json`.
+- Hedged requests are described in `architecture.md` and not built. They are the next optimisation after the chaos endpoint, since hedging roughly doubles spend and needs the cost budget first.
+
 ## Metrics
 
 `GET /metrics` exposes, per provider and per request class: request attempts by outcome, errors by type, fallbacks, breaker opens, breaker state as a gauge, request latency as a histogram (p50 and p95 through `histogram_quantile`), cost by tenant and feature, queue depth, jobs enqueued, drained and dropped by reason, and idempotent replays. That is the set a chaos run is read from, so the before and after table is measured rather than described.
