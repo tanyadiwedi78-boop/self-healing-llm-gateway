@@ -18,7 +18,8 @@ from app.observability import metrics
 from app.queue import deferrable
 from app.schemas.metadata import RequestMetadata
 from app.schemas.requests import ChatRequest
-from app.services.gateway_service import check_budget, handle_chat
+from app.services import gateway_service
+from app.services.gateway_service import handle_chat
 from app.services import stream_service
 from app.storage import idempotency
 
@@ -122,10 +123,19 @@ async def stream_response(body, meta):
     if meta.request_class != "interactive":
         raise InvalidRequestError("stream=true is only available for the interactive class.")
 
-    await check_budget(meta)
+    # The budget is claimed here, before the response starts, so a refusal is a
+    # 429 and not an error event inside a stream that already answered 200.
+    settings = get_settings()
+    providers = gateway_service.choose_providers(meta)
+    max_tokens = min(body.max_tokens or settings.max_output_tokens, settings.max_output_tokens)
+    reservation = (
+        await gateway_service.reserve_budget(meta, body, providers[0], max_tokens)
+        if providers
+        else gateway_service.Reservation(meta.tenant_id, 0.0)
+    )
 
     return StreamingResponse(
-        stream_service.stream_chat(body, meta),
+        stream_service.stream_chat(body, meta, reservation),
         media_type="text/event-stream",
         headers={"X-Request-Id": meta.request_id, "Cache-Control": "no-cache"},
     )

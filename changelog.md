@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased] - 2026-10-15
 
+### Atomic budget reservation (2026-12-28, branch `step14-budget-reservation`)
+
+Check-then-spend was a race: two workers could both read a total with room for one request and both charge after it.
+
+- `reserve()` is one Lua script in Redis: read the period's total, compare with the budget, increment, in a single step. `settle()` replaces the reservation with the real cost and refunds the difference.
+- The reservation is the request's worst case (prompt tokens plus the completion cap at the provider's price), so a request that could overshoot is refused rather than allowed to.
+- The stream path reserves in the router before the response starts, so a refusal is still a 429 rather than an error inside a stream.
+- `tests/integration/test_multi_worker_redis.py` starts a real redis-server and two real processes: with room for one reservation, exactly one is admitted; one idempotency key gets one `claimed` and one `conflict`; one half-open probe goes to one process.
+- `tests/unit/test_budgets.py` is rewritten around reservations: the refund is asserted, and a concurrent pair is asserted to admit exactly one.
+
+Suite 173 → 177, including 3 integration tests against a real Redis server.
+
+
 ### Hedging, with the cost measured instead of hidden (2026-12-28, branch `step13-hedging`)
 
 `X-Hedge: on` sends one buffered request to two providers, keeps the first good answer and cancels the other. Off by default and refused with a 400 when `HEDGE_ENABLED` is false, so a caller is never told it got protection it did not get.

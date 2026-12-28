@@ -95,23 +95,64 @@ def build_response(result, meta, attempts, start):
     )
 
 
-async def check_budget(meta):
-    """Refuse before anything is spent, not after."""
-    if not meta.budget_usd:
-        return
+def estimate_tokens(request) -> int:
+    chars = sum(len(message.content or "") for message in request.messages)
+    return max(1, chars // 4)
 
-    spent = await spend.get_store().get_spent(meta.tenant_id)
-    if spent < meta.budget_usd:
-        return
 
+def estimate_max_cost(provider, request, max_tokens: int) -> float:
+    """The most this request could cost on this provider, before it is sent."""
+    return calculate_cost(provider.model, estimate_tokens(request), max_tokens)
+
+
+class Reservation:
+    """What this request has claimed of the tenant's budget."""
+
+    def __init__(self, tenant: str, amount: float):
+        self.tenant = tenant
+        self.amount = amount
+
+
+def refuse_budget(meta, spent: float) -> None:
     metrics.record_budget_refusal(meta.tenant_id)
     logger.warning(
         f"budget_exceeded request_id={meta.request_id} tenant={meta.tenant_id} "
-        f"spent_usd={spent:.4f} budget_usd={meta.budget_usd:.4f}"
+        f"spent_usd={spent:.6f} budget_usd={meta.budget_usd:.6f}"
     )
     raise BudgetExceededError(
         f"Tenant {meta.tenant_id} has used its budget of {meta.budget_usd} USD for this period."
     )
+
+
+async def reserve_budget(meta, request, provider, max_tokens: int) -> Reservation:
+    """Claim the worst case of this request, atomically, before it is sent.
+
+    A free provider has no price, so there is nothing to reserve and the plain
+    check is enough: nothing can be spent. Everything else reserves, because a
+    check followed by a charge is two steps and two workers can both pass a
+    budget with room for one.
+    """
+    if not meta.budget_usd:
+        return Reservation(meta.tenant_id, 0.0)
+
+    amount = estimate_max_cost(provider, request, max_tokens)
+    store = spend.get_store()
+
+    if amount <= 0:
+        spent = await store.get_spent(meta.tenant_id)
+        if spent >= meta.budget_usd:
+            refuse_budget(meta, spent)
+        return Reservation(meta.tenant_id, 0.0)
+
+    admitted, total = await store.reserve(meta.tenant_id, amount, meta.budget_usd)
+    if not admitted:
+        refuse_budget(meta, total)
+    return Reservation(meta.tenant_id, amount)
+
+
+async def settle_budget(reservation: Reservation, actual_cost: float) -> None:
+    """Replace the reservation with what was really spent, refunding the rest."""
+    await spend.get_store().settle(reservation.tenant, reservation.amount, actual_cost)
 
 
 async def handle_chat(request, meta):
@@ -122,18 +163,33 @@ async def handle_chat(request, meta):
     # spend from it, so a slow provider cannot stretch the request.
     deadline_at = deadline_from(meta.deadline_ms)
 
-    await check_budget(meta)
-
     providers = choose_providers(meta)
     if not providers:
         raise AllProvidersFailedError(
             f"No provider is enabled for the '{meta.request_class}' request class."
         )
 
+    reservation = await reserve_budget(meta, request, providers[0], max_tokens)
+
+    try:
+        response, charged = await _run_providers(
+            request, meta, deadline_at, max_tokens, providers, start, reservation
+        )
+    except BaseException:
+        # Nothing answered, so nothing was spent: give the reservation back.
+        await settle_budget(reservation, 0.0)
+        raise
+
+    await settle_budget(reservation, charged)
+    return response
+
+
+async def _run_providers(request, meta, deadline_at, max_tokens, providers, start, reservation):
     if meta.hedge:
         hedged = await handle_hedged(request, meta, deadline_at, max_tokens, providers, start)
         if hedged is not None:
-            return hedged
+            charged = hedged.gateway_metadata.cost_usd + hedged.gateway_metadata.hedge_extra_cost_usd
+            return hedged, charged
 
     attempts = []   # failed tries, like "openrouter:rate_limit"
 
@@ -203,8 +259,7 @@ async def handle_chat(request, meta):
         await tracker.record_success(provider.name, result.latency_ms)
         metrics.record_attempt(provider.name, meta.request_class, "ok")
         response = build_response(result, meta, attempts, start)
-        await spend.get_store().add_spend(meta.tenant_id, response.gateway_metadata.cost_usd)
-        return response
+        return response, response.gateway_metadata.cost_usd
 
     if attempts and all(attempt.endswith(":circuit_open") for attempt in attempts):
         # Every provider this class may use is out. That is a clear reason, and
@@ -284,12 +339,6 @@ async def handle_hedged(request, meta, deadline_at, max_tokens, providers, start
     response.gateway_metadata.hedge_waste_known = waste_known
 
     metrics.record_hedge(winner.name, losers, extra_tokens, extra_cost)
-
-    # The answer is charged like any other, and the losing call was paid for too,
-    # so it is money spent on this tenant's behalf even though nobody reads it.
-    await spend.get_store().add_spend(meta.tenant_id, response.gateway_metadata.cost_usd)
-    if extra_cost:
-        await spend.get_store().add_spend(meta.tenant_id, extra_cost)
 
     logger.info(
         f"hedge_result request_id={meta.request_id} winner={winner.name} "

@@ -38,7 +38,6 @@ from app.observability import metrics
 from app.providers import caller
 from app.providers.models import CONTINUE_PROMPT
 from app.services import gateway_service
-from app.storage import spend
 from app.schemas.requests import ChatRequest
 from app.services.cost_service import calculate_cost
 from app.resilience.retry import MIN_USEFUL_SECONDS, attempt_timeout, deadline_from, remaining_seconds
@@ -142,7 +141,7 @@ def stream_metadata(
     }
 
 
-async def finish_stream(meta, request, provider, text: str, usage: dict | None, attempts, started) -> dict:
+async def finish_stream(meta, request, provider, text: str, usage: dict | None, attempts, started, reservation) -> dict:
     """Everything a finished stream owes: the metadata, the metrics, the spend."""
     metadata = stream_metadata(request, meta.request_id, provider, text, usage, attempts, started)
     gateway_metadata = metadata["gateway_metadata"]
@@ -155,9 +154,10 @@ async def finish_stream(meta, request, provider, text: str, usage: dict | None, 
     )
     metrics.record_cost(meta.tenant_id, meta.feature, gateway_metadata["cost_usd"])
     metrics.observe_latency(provider.name, meta.request_class, gateway_metadata["latency_ms"])
-    # A streamed request costs money like any other, so the tenant's budget has
-    # to see it. Without this line a tenant could stream all day for free.
-    await spend.get_store().add_spend(meta.tenant_id, gateway_metadata["cost_usd"])
+    # A streamed request costs money like any other, so the reservation made
+    # before the stream is settled to what it really cost. Without this a tenant
+    # could stream all day for free.
+    await gateway_service.settle_budget(reservation, gateway_metadata["cost_usd"])
     return metadata
 
 
@@ -210,10 +210,13 @@ def is_tool_request(request: ChatRequest) -> bool:
     return bool(request.tools)
 
 
-async def stream_chat(request: ChatRequest, meta):
+async def stream_chat(request: ChatRequest, meta, reservation=None):
     """Yield server sent events for one request, falling forward across providers."""
+    if reservation is None:
+        reservation = gateway_service.Reservation(meta.tenant_id, 0.0)
+
     if is_tool_request(request):
-        async for event in stream_tool_call(request, meta):
+        async for event in stream_tool_call(request, meta, reservation):
             yield event
         return
 
@@ -225,6 +228,7 @@ async def stream_chat(request: ChatRequest, meta):
     # Same routing decision as the buffered path, so both agree on the order.
     providers = gateway_service.choose_providers(meta)
     if not providers:
+        await gateway_service.settle_budget(reservation, 0.0)
         yield sse({"error": {"message": "No provider is enabled for this request class.", "type": "all_providers_failed"}})
         yield sse_done()
         return
@@ -285,12 +289,14 @@ async def stream_chat(request: ChatRequest, meta):
         if attempts:
             metrics.record_fallback(meta.request_class)
 
-        metadata = await finish_stream(meta, request, provider, partial, usage, attempts, started)
+        metadata = await finish_stream(meta, request, provider, partial, usage, attempts, started, reservation)
         yield sse(metadata)
         yield sse_done()
         return
 
-    # Nothing served the whole answer.
+    # Nothing served the whole answer, so nothing was spent.
+    await gateway_service.settle_budget(reservation, 0.0)
+
     message = "Every provider failed before the answer finished."
     if last_error == "deadline":
         message = "The request deadline was reached before the answer finished."
@@ -301,7 +307,7 @@ async def stream_chat(request: ChatRequest, meta):
     yield sse_done()
 
 
-async def stream_tool_call(request: ChatRequest, meta):
+async def stream_tool_call(request: ChatRequest, meta, reservation=None):
     """Stream one agent turn: either one complete tool call, or an error.
 
     Nothing is forwarded while a provider is still writing, so a break has
@@ -316,6 +322,7 @@ async def stream_tool_call(request: ChatRequest, meta):
 
     providers = gateway_service.choose_providers(meta)
     if not providers:
+        await gateway_service.settle_budget(reservation, 0.0)
         yield sse({"error": {"message": "No provider is enabled for this request class.", "type": "all_providers_failed"}})
         yield sse_done()
         return
@@ -398,7 +405,7 @@ async def stream_tool_call(request: ChatRequest, meta):
             yield sse(chunk(text, provider.name, meta.request_id))
         yield sse(tool_chunk(calls, provider.name, meta.request_id))
 
-        metadata = await finish_stream(meta, request, provider, text, usage, attempts, started)
+        metadata = await finish_stream(meta, request, provider, text, usage, attempts, started, reservation)
         metadata["gateway_metadata"].update(
             {
                 "tool_calls": len(calls),
@@ -409,6 +416,8 @@ async def stream_tool_call(request: ChatRequest, meta):
         yield sse(metadata)
         yield sse_done()
         return
+
+    await gateway_service.settle_budget(reservation, 0.0)
 
     message = "Every provider failed before the tool call was complete."
     if last_error == "deadline":

@@ -81,7 +81,7 @@ Every row says what the gateway does today and which test proves it. A row that 
 | The cost of a streamed answer | The provider's own usage block is read from the final chunk when it sends one, and an estimate from text length is used only when it does not. Every answer says which it used, the two are counted separately in `/metrics`, and a streamed request is charged to the tenant's budget like any other. | `tests/unit/test_stream_usage.py` |
 | A retry after a write | A request with an `Idempotency-Key` claims the key before anything is sent. A repeat returns the stored answer with `X-Idempotency-Replay: true` and never reaches a provider, so a retry cannot repeat a side effect. | `tests/unit/test_idempotency.py::test_the_same_key_twice_makes_one_provider_call` |
 | A duplicate idempotency key | The same key with a different body is a `422 idempotency_key_reused`, not a replay of an answer to a different question. A duplicate while the first is still running gets `409`. Keys are scoped per tenant, so two tenants cannot collide. | `tests/unit/test_idempotency.py` |
-| A tenant over budget | Cost is added to the tenant's spend after every answered request, and the budget is checked before the next one is sent. Over budget answers `429 budget_exceeded` with no provider call, and one tenant running out does not touch another. | `tests/unit/test_budgets.py` |
+| A tenant over budget | A request reserves its worst case atomically before it is sent, and settles to the real cost after, so two workers cannot both pass a budget with room for one. Over budget answers `429 budget_exceeded` with no provider call, and one tenant running out does not touch another. | `tests/unit/test_budgets.py`, `tests/integration/test_multi_worker_redis.py::test_two_workers_cannot_double_spend_a_budget_with_room_for_one` |
 | Deferrable work during an outage | Interactive callers get a `503` at once. Deferrable work is accepted with `202` and a request id, waits on a bounded queue, and is served when a provider returns; the caller collects it from `GET /v1/requests/{id}`. | `tests/unit/test_queue.py::test_queued_work_is_served_when_a_provider_returns` |
 | The queue is full | A full queue refuses with `503 queue_full` instead of growing. Work older than `QUEUE_MAX_AGE_SECONDS` is dropped with a reason and answers `410`, never served late. | `tests/unit/test_queue.py::test_a_full_queue_refuses_instead_of_growing`, `::test_work_that_waited_too_long_is_dropped_with_a_reason` |
 | Breaking a provider on purpose | `POST /chaos/inject` makes a named provider fail, answer slowly, or fail a share of calls, at the one boundary every provider call passes through. It needs `ENABLE_CHAOS=true` and the admin key, and the injected latency respects the request deadline like a real slow provider. | `tests/unit/test_chaos.py` |
@@ -110,7 +110,7 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions \
 
 ## Status
 
-Built and tested: request path, tenant auth, metadata, deadlines, retries with backoff and jitter, provider fallback, per class routing, Redis health window, circuit breaker with half open probes and stated recovery, idempotency keys, the deferrable queue with result collection, per tenant budgets, streaming with mid-stream continuation, tool calls with restart-on-break, streamed cost from the provider's own usage block, hedging with its cost measured, chaos injection, Prometheus metrics, per provider pricing, and a concurrent load test.
+Built and tested: request path, tenant auth, metadata, deadlines, retries with backoff and jitter, provider fallback, per class routing, Redis health window, circuit breaker with half open probes and stated recovery, idempotency keys, the deferrable queue with result collection, per tenant budgets with atomic reservations, streaming with mid-stream continuation, tool calls with restart-on-break, streamed cost from the provider's own usage block, hedging with its cost measured, chaos injection, Prometheus metrics, per provider pricing, and a concurrent load test.
 
 Next: the ninety second demo recording, and hedging after that.
 
@@ -203,6 +203,24 @@ Measured with a real provider: 3 hedged requests racing the real Gemini key agai
 
 What is not built: hedging a stream. Two streams racing would mean the caller receives two answers and the gateway picks a winner mid-sentence; that is a different design with a different failure mode, and it is not in this branch.
 
+## Budgets under more than one worker
+
+A budget checked before a request and charged after it is two steps, so two workers can both read a total with room for one request, both send it, and both charge afterwards. The tenant ends up over budget and no single worker did anything wrong.
+
+Now a request claims its worst case before it is sent, in one operation: a Lua script that reads the period's total and reserves in the same step, so two workers cannot both pass a budget with room for one. When the answer arrives the reservation is settled to the real cost and the difference is refunded.
+
+| What | Result |
+|---|---|
+| Reservation for a request of 1 prompt token and a 10 token cap, at 1 USD per million | 0.000011 USD |
+| Real cost of that request when it answered | 0.000005 USD, refunded after the answer |
+| Budget of 0.000012, two processes, 5 reservation attempts each | **1 admitted in total**, 9 refused, spent 0.000011 |
+| Same budget, two processes, one idempotency key | one `claimed`, one `conflict` |
+| Same, breaker open with a probe due | exactly one process took the probe |
+
+The last two rows are not new behaviour, but they are now tested the way they fail: `tests/integration/test_multi_worker_redis.py` starts a real `redis-server` and two real Python processes, because two coroutines in one process share memory and would prove nothing.
+
+The cost of the reservation is a conservative refusal: a request whose worst case does not fit is refused even when its real cost would have. A request that dies between reserving and settling leaves its reservation until the period ends, which is the safe direction for a budget.
+
 ## Known trade-offs
 
 - The chat endpoint does not declare a `response_model`. A deferrable request can answer `202` with a queue acknowledgement instead of a completion, so an accurate schema would be a union, and a tight schema that describes only the happy path would lie. Loose beats wrong for now.
@@ -213,6 +231,7 @@ What is not built: hedging a stream. Two streams racing would mean the caller re
 - The model ids in `config.py` are unverified against the live providers. Prices come from the published pages recorded in `pricing.json`.
 - Streaming continuation is proven against the mock and against an injected drop, not against a real provider connection. The section above says exactly which parts.
 - Hedging costs one extra provider call per hedged request, and a cancelled losing call may still be billed by the provider. The gateway reports the loser's tokens only when the loser finished; otherwise it says the cost is unknown.
+- A budget reservation is the request's worst case, so a request whose worst case does not fit is refused even if its real cost would have. A reservation left by a crashed request holds its money until the period ends.
 - A provider reports usage only in its final chunk, so a stream's exact cost is known after the money is spent. The budget is checked before the stream against what the tenant has already spent, exactly as for a buffered request, so one stream can overshoot the budget by its own cost.
 - A provider that does not report usage gets an estimate, labelled as one. The estimate is characters/4, which is wrong in the third decimal and can be wrong by more on a prompt full of JSON or tool schemas.
 - A tool-call stream is atomic by design: the caller gets nothing until the whole call has arrived, so the time to the first byte of a tool call is the whole call's latency. That is the price of never handing an application half a JSON object. A caller that wants token-by-token prose and tool calls in the same response is not served by this.
