@@ -23,14 +23,19 @@ class Settings(BaseSettings):
     )
 
     # ---------- LLM provider keys ----------
-    groq_api_key: SecretStr = Field(default=SecretStr(""))
     gemini_api_key: SecretStr = Field(default=SecretStr(""))
+    openrouter_api_key: SecretStr = Field(default=SecretStr(""))
+
+    # Configured but unfunded: no credit on the account, so it is last in the
+    # chain and a 402 or quota error is never retried.
+    openai_api_key: SecretStr = Field(default=SecretStr(""))
 
 
     pricing_file : str = "pricing.json"
 
     #------------   Providers Name ------------------
-    provider_names: list[str] = ["gemini", "groq"]
+    # The order is the fallback order. Cheap and free tier first, unfunded last.
+    provider_names: list[str] = ["gemini", "openrouter", "openai"]
 
     enable_mock_provider: bool = False
 
@@ -55,15 +60,21 @@ class Settings(BaseSettings):
     enable_chaos: bool = False          # chaos switch
 
 
-    
-
     # ---------- Default models (LiteLLM format: "provider/model") ----------
-    groq_model: str = "groq/qwen/qwen3.8-27b"
     gemini_model: str = "gemini/gemini-3.1-flash-lite"
+    openrouter_model: str = "openrouter/deepseek/deepseek-v4.1-flash"
+    openai_model: str = "openai/gpt-6.1-terra"
 
     provider_timeout_seconds: float = Field(
         default=20.0,
         description="Maximum time for one provider call before ProviderTimeoutError",
+    )
+
+    # ---------- Deadlines ----------
+    request_deadline_ms: int = Field(
+        default=15_000,
+        description="Total time one request may take, retries and fallback included. "
+        "A caller can shorten it with X-Deadline-Ms.",
     )
 
     # ---------- Redis ----------
@@ -114,11 +125,15 @@ class Settings(BaseSettings):
     # ---------- Retry ----------
     max_retries: int = Field(
         default=2,
-        description="Maximum retries before falling back to the next provider",
+        description="Maximum retries per provider before falling back to the next one",
     )
     retry_base_delay_seconds: float = Field(
         default=1.0,
         description="Base delay for exponential backoff with jitter",
+    )
+    retry_max_delay_seconds: float = Field(
+        default=8.0,
+        description="Ceiling for one backoff wait, so a retry loop cannot stall a request",
     )
 
     model_config = SettingsConfigDict(

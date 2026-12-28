@@ -30,7 +30,9 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("ENABLE_MOCK_PROVIDER", "true")
     monkeypatch.setenv("ENVIRONMENT", "development")
     monkeypatch.setenv("GEMINI_API_KEY", "")
-    monkeypatch.setenv("GROQ_API_KEY", "")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setenv("MAX_RETRIES", "0")
     get_settings.cache_clear()
     registry.get_providers.cache_clear()
 
@@ -90,6 +92,47 @@ def test_missing_feature_is_400(client):
     )
     assert response.status_code == 400
     assert response.json()["error"]["type"] == "missing_metadata"
+
+
+def test_a_short_deadline_returns_504_with_the_attempts(client):
+    from app.providers import mock
+
+    # A provider that answers slower than the deadline allows.
+    mock.set_behavior("mock", latency_ms=5000)
+    try:
+        response = client.post(
+            "/v1/chat/completions",
+            json=CHAT_BODY,
+            headers={**HEADERS, "X-Deadline-Ms": "200"},
+        )
+    finally:
+        mock.reset_behaviors()
+
+    assert response.status_code == 504
+    body = response.json()["error"]
+    assert body["type"] == "deadline_exceeded"
+    assert body["attempts"] == ["mock:deadline"]
+    assert body["retryable"] is False
+
+
+def test_an_unreadable_deadline_is_rejected(client):
+    response = client.post(
+        "/v1/chat/completions",
+        json=CHAT_BODY,
+        headers={**HEADERS, "X-Deadline-Ms": "soon"},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_metadata"
+
+
+def test_a_deadline_below_the_minimum_is_rejected(client):
+    response = client.post(
+        "/v1/chat/completions",
+        json=CHAT_BODY,
+        headers={**HEADERS, "X-Deadline-Ms": "10"},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_metadata"
 
 
 def test_root_lists_the_service(client):

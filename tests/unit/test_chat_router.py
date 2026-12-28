@@ -1,9 +1,11 @@
+import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from app.core.auth import TenantContext, get_tenant
+from app.core.config import get_settings
 from app.core.exceptions import GatewayError
 from app.middleware.request_id import RequestIdMiddleware
 from app.providers import mock
@@ -45,6 +47,16 @@ def use_providers(monkeypatch, names):
         return providers
 
     monkeypatch.setattr(gateway_service, "get_enabled_providers", fake_get_enabled_providers)
+
+
+@pytest.fixture(autouse=True)
+def no_retries(monkeypatch):
+    # These tests are about fallback order, not about retries. Retries have
+    # their own test file, so keep every provider to one attempt here.
+    monkeypatch.setenv("MAX_RETRIES", "0")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 def setup_function():
@@ -110,3 +122,39 @@ def test_streaming_is_refused():
     response = make_client().post("/v1/chat/completions", json=body, headers=GOOD_HEADERS)
     assert response.status_code == 400
     assert response.json()["error"]["type"] == "invalid_request"
+
+def test_an_unfunded_provider_is_skipped_and_the_chain_continues(monkeypatch):
+    # OpenAI has no credit. That is a billing fact, not the provider's health,
+    # and it must not end the request while another provider can answer.
+    use_providers(monkeypatch, ["openai", "b"])
+    mock.set_behavior("openai", error="quota_exceeded")
+    response = make_client().post("/v1/chat/completions", json=GOOD_BODY, headers=GOOD_HEADERS)
+
+    assert response.status_code == 200
+    info = response.json()["gateway_metadata"]
+    assert info["provider"] == "b"
+    assert info["attempts"] == ["openai:quota_exceeded"]
+
+
+def test_a_402_is_classified_as_unfunded():
+    from app.core import exceptions as errors
+    from app.providers.litellm_client import convert_error
+
+    class FakePaymentRequired(Exception):
+        status_code = 402
+
+    error = convert_error(FakePaymentRequired("no credit"), "openai")
+
+    assert isinstance(error, errors.PaymentRequiredError)
+    assert error.retryable is False
+    assert error.counts_against_provider is False
+    assert error.unfunded is True
+
+
+def test_a_caller_fault_error_does_not_try_the_next_provider(monkeypatch):
+    use_providers(monkeypatch, ["a", "b"])
+    mock.set_behavior("a", error="content_filter")
+    response = make_client().post("/v1/chat/completions", json=GOOD_BODY, headers=GOOD_HEADERS)
+
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "content_filter"

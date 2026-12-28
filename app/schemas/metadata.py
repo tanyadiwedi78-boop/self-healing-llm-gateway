@@ -20,3 +20,8 @@ class RequestMetadata(BaseModel):
 
     # Optional. Phase 4 needs it so a retried request cannot run its side effect twice.
     idempotency_key: str | None = Field(default=None, max_length=64)
+
+    # How long this request may take in total, retries and fallback included.
+    # The caller may shorten it with X-Deadline-Ms; the gateway default applies
+    # when the header is absent.
+    deadline_ms: int = Field(default=15_000, ge=100, le=120_000)

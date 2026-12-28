@@ -74,10 +74,27 @@ class ProviderModelNotFoundError(ProviderError):
     retryable = False
 
 
-class ProviderQuotaError(ProviderError):
+class UnfundedProviderError(ProviderError):
+    """The provider account cannot be billed: no credit, or a hard quota.
+
+    This is our billing fact, not the provider's health, so it does not count
+    against the provider. It is also never retried: a retry on an unfunded
+    account costs a request and cannot succeed.
+    """
+    retryable = False
+    counts_against_provider = False
+    unfunded = True
+
+
+class ProviderQuotaError(UnfundedProviderError):
     """No credits left: a billing problem, not a short rate limit."""
     error_type = "quota_exceeded"
-    retryable = False
+
+
+class PaymentRequiredError(UnfundedProviderError):
+    """The provider answered 402 Payment Required."""
+    http_status = 402
+    error_type = "payment_required"
 
 
 class ContentFilterError(ProviderError):
@@ -109,6 +126,26 @@ class CircuitOpenError(GatewayError):
     retryable = True
 
 
+class DeadlineExceededError(GatewayError):
+    """The request ran out of its own deadline before a provider answered.
+
+    The caller set that deadline, so retrying the same request would only
+    spend the same time again.
+    """
+    http_status = 504
+    error_type = "deadline_exceeded"
+    retryable = False
+
+    def __init__(self, message: str = "", *, attempts: list[str] | None = None, provider=None):
+        super().__init__(message, provider=provider)
+        self.attempts = attempts or []
+
+    def to_dict(self) -> dict:
+        body = super().to_dict()
+        body["error"]["attempts"] = self.attempts
+        return body
+
+
 class AllProvidersFailedError(GatewayError):
     """Every provider in the fallback chain failed."""
     http_status = 503
@@ -116,7 +153,7 @@ class AllProvidersFailedError(GatewayError):
 
     def __init__(self, message: str = "", *, attempts: list[str] | None = None):
         super().__init__(message)
-        self.attempts = attempts or []   # e.g. ["groq:rate_limit", "gemini:timeout"]
+        self.attempts = attempts or []   # e.g. ["openrouter:rate_limit", "gemini:timeout"]
 
 
 class MissingMetadataError(GatewayError):

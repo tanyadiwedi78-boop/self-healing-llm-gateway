@@ -52,6 +52,8 @@ def convert_error(exc: Exception, provider_name: str, api_key: str = "") -> erro
         return errors.ProviderAuthError(message, provider=provider_name)
     if status == 404:
         return errors.ProviderModelNotFoundError(message, provider=provider_name)
+    if status == 402:
+        return errors.PaymentRequiredError(message, provider=provider_name)
     if status == 429:
         return errors.RateLimitError(message, provider=provider_name)
     if status is not None and status >= 500:
@@ -61,8 +63,15 @@ def convert_error(exc: Exception, provider_name: str, api_key: str = "") -> erro
     return errors.ProviderError(message, provider=provider_name)
 
 
-async def call_provider(provider: Provider, request: ChatRequest, max_tokens: int) -> CallResult:
-    
+async def call_provider(
+    provider: Provider,
+    request: ChatRequest,
+    max_tokens: int,
+    timeout_seconds: float | None = None,
+) -> CallResult:
+    # The caller passes whatever is left of the request deadline, so one slow
+    # provider cannot use the whole budget.
+    timeout = timeout_seconds if timeout_seconds is not None else provider.timeout_seconds
 
     api_key = provider.api_key.get_secret_value()   
     messages = [message.model_dump() for message in request.messages]
@@ -78,7 +87,7 @@ async def call_provider(provider: Provider, request: ChatRequest, max_tokens: in
             model=provider.model,        
             messages=messages,
             api_key=api_key,
-            timeout=provider.timeout_seconds,
+            timeout=timeout,
             num_retries=0,              
             **options,
         )

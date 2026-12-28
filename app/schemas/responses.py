@@ -26,7 +26,7 @@ class GatewayMetadata(BaseModel):
     latency_ms: float              
     cost_usd: float = 0.0          
     fallback_used: bool = False    
-    attempts: list[str] = Field(default_factory=list)   # failed tries, e.g. ["groq:rate_limit"]
+    attempts: list[str] = Field(default_factory=list)   # failed tries, e.g. ["openrouter:rate_limit"]
     cached: bool = False          
 
 

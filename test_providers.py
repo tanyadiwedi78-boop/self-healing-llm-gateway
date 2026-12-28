@@ -1,10 +1,9 @@
 """
-Test script to check connectivity and responses from active LLM providers (Gemini and Groq).
+Test script to check connectivity and responses from the configured providers
+(Gemini, OpenRouter, and OpenAI, in that order).
 It uses asyncio to test each enabled provider defined in configuration.
 
-Recommended models to put in your .env file:
-- Gemini: GEMINI_MODEL=gemini/gemini-pro (or gemini/gemini-1.5-pro)
-- Groq:   GROQ_MODEL=groq/llama3-8b-8192
+Models come from .env: GEMINI_MODEL, OPENROUTER_MODEL, OPENAI_MODEL.
 """
 
 import sys
@@ -49,13 +48,7 @@ async def test_all_providers() -> None:
             print(f"            Latency: {response.latency_ms:.1f}ms\n")
         except Exception as error:
             print(f"  [FAILED]  {provider.name}: {error}")
-            print(f"  [ADVICE]  Update your .env file with a valid model for '{provider.name}':")
-            if provider.name == "gemini":
-                print(f"            GEMINI_MODEL=gemini/gemini-pro")
-            elif provider.name == "groq":
-                print(f"            GROQ_MODEL=groq/llama3-8b-8192\n")
-            else:
-                print(f"            Check provider dashboard for supported model names.\n")
+            print(f"  [ADVICE]  Check {provider.name.upper()}_MODEL in .env against the provider dashboard.")
 
     # Brief pause to allow underlying HTTP/SSL transports to close cleanly before loop termination
     await asyncio.sleep(0.2)

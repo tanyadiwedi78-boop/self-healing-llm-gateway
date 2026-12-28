@@ -30,14 +30,25 @@ def reset_behaviors():
     behaviors.clear()
 
 
-async def call_mock(provider, request):
+async def call_mock(provider, request, timeout_seconds=None):
     behavior = behaviors.get(provider.name, {})
     latency_ms = behavior.get("latency_ms", 0)
     error = behavior.get("error")
     fail_rate = behavior.get("fail_rate", 1.0)
 
     start = time.perf_counter()
-    await asyncio.sleep(latency_ms / 1000)
+    delay = latency_ms / 1000
+
+    # A provider that answers slower than the time allowed has failed, exactly
+    # like a real one. This is the slow-failure case every deadline has to catch.
+    if timeout_seconds is not None and delay > timeout_seconds:
+        await asyncio.sleep(timeout_seconds)
+        raise errors.ProviderTimeoutError(
+            f"mock slow answer, {delay:.2f}s needed, {timeout_seconds:.2f}s allowed",
+            provider=provider.name,
+        )
+
+    await asyncio.sleep(delay)
 
     # fails after the delay, like a slow real provider
     if error is not None and random.random() < fail_rate:
@@ -55,4 +66,3 @@ async def call_mock(provider, request):
         completion_tokens=len(answer.split()),
         latency_ms=(time.perf_counter() - start) * 1000,
     )
-    
