@@ -64,7 +64,7 @@ This is the failure that hurts most, because nothing looks like an error. The pr
 
 **What an application sees without a gateway:** a request that hangs for as long as the provider takes, then a timeout, and a retry that hangs again. One slow provider turns into thirty seconds of a user waiting.
 
-**What the gateway does:** one absolute deadline per request, set by `X-Deadline-Ms` or the `REQUEST_DEADLINE_MS` default. Each attempt is given `min(provider timeout, time left)`, a retry is skipped when the wait alone would pass the deadline, and a provider that uses the whole budget answers `504 deadline_exceeded` with the attempts list. The slow answer also counts against the provider's health, so p95 over the budget opens its breaker.
+**What the gateway does:** one absolute deadline per request, set by `X-Deadline-Ms` or the `REQUEST_DEADLINE_MS` default. Each attempt is given its share of what is left: `min(provider timeout, time left / providers still to try)`. The share is the part that matters, because without it the first provider can spend the whole budget and the caller gets a `504` while a healthy provider behind it was never asked. A retry is skipped when the wait alone would pass the deadline, and when every candidate has had its share and none answered, the caller gets `504 deadline_exceeded` with the attempts list. The slow answer also counts against the provider's health, so p95 over the budget opens its breaker.
 
 **Reproduce:** a provider that needs eight seconds, against a half second deadline:
 
@@ -84,7 +84,9 @@ curl -X POST http://127.0.0.1:8099/v1/chat/completions \
 
 Measured on this repo: `504` in **0.51s** for a provider that needed 8s, with `attempts: ["mock:deadline"]`.
 
-**Proved by:** `tests/unit/test_retry.py::test_a_slow_provider_is_bounded_by_the_deadline`, `tests/unit/test_main.py::test_a_short_deadline_returns_504_with_the_attempts`.
+Measured against a real provider on 2026-12-28: 12 requests, a real Gemini key behind a 12 s deadline with the mock as the second provider. Before the share was split, one slow real call took the whole deadline and the request answered `504` with the mock unused. After the fix, the same 12 requests answered 12 times: 9 from Gemini, 3 from the mock after the real provider timed out, p50 1848 ms, p95 9088 ms, 3 fallbacks.
+
+**Proved by:** `tests/unit/test_retry.py::test_a_slow_provider_is_bounded_by_the_deadline`, `tests/unit/test_deadline_budget.py::test_a_slow_provider_cannot_starve_the_one_behind_it`, `tests/unit/test_main.py::test_a_short_deadline_returns_504_with_the_attempts`.
 
 ---
 
@@ -339,13 +341,17 @@ curl -N localhost:8000/v1/chat/completions -H "Authorization: Bearer $KEY" \
   -d '{"messages":[{"role":"user","content":"hi"}],"stream":true}'
 ```
 
-Measured over HTTP on this repo: gemini sent `mock ` and dropped, openrouter sent `answer from openrouter`, the caller's text was `mock answer from openrouter`, and the metadata chunk read `attempts: ["gemini:connection_error"]`, `fallback_used: true`.
+Measured over HTTP on this repo with the mock providers: gemini sent `mock ` and dropped, openrouter sent `answer from openrouter`, the caller's text was `mock answer from openrouter`, and the metadata chunk read `attempts: ["gemini:connection_error"]`, `fallback_used: true`.
+
+Measured with a real provider on 2026-12-28: the healthy stream's first delta arrived in 1201 ms and the caller's text was `Red, blue`. With a drop injected after two deltas, the caller received `Red,` and ` blue` from the real provider, the stream broke, and the mock finished the answer: final text `Red, bluemock answer from mock`, the partial text present once, metadata `attempts: ["gemini:connection_error"]`, `fallback_used: true`. The seam in that text is the mock continuing its own sentence rather than finishing Gemini's, which is what the unproven case below is about.
+
+A rule with both an `error` and a `drop_after` used to fail the stream at token zero, because the injected error fired at the caller boundary before any token was sent. The drop now happens after the deltas, with the error type the rule named, and `tests/unit/test_chaos_drop.py` holds that.
 
 Two combinations are refused on purpose: a stream cannot carry an `Idempotency-Key` (a stream cannot be stored and replayed), and a stream is interactive only (a queued stream would have nobody left to stream to).
 
-**Proved by:** `tests/unit/test_streaming.py`.
+**Proved by:** `tests/unit/test_streaming.py`, `tests/unit/test_chaos_drop.py`.
 
-What this does not prove: a real provider dropping a real connection mid-token, a partial UTF-8 character at the break, or a real model obeying the continuation instruction. Those need a real key, and the README says so in the same words.
+What this does not prove: a real provider dropping a real connection mid-token (the drop is injected at the boundary, so the network itself is not what broke), a partial UTF-8 character at the break, or a real model obeying the continuation instruction. The README says so in the same words.
 
 ---
 

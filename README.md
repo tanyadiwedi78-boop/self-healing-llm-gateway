@@ -55,7 +55,7 @@ Every row says what the gateway does today and which test proves it. A row that 
 | Scenario | What the gateway does | Proved by |
 |---|---|---|
 | A provider fails fast | Retries only retryable errors with jittered backoff inside the request deadline, then falls back to the next provider. The failure goes into the health window. | `tests/unit/test_retry.py`, `tests/unit/test_chat_router.py::test_fallback_is_visible` |
-| A provider fails slowly | One absolute deadline per request, and each attempt gets only the time that is left. A provider that eats the budget answers `504 deadline_exceeded`, not a 20 second hang. | `tests/unit/test_retry.py::test_a_slow_provider_is_bounded_by_the_deadline`, `tests/unit/test_main.py::test_a_short_deadline_returns_504_with_the_attempts` |
+| A provider fails slowly | One absolute deadline per request, and each attempt gets its share of what is left. With two providers still candidates each gets half, so a provider that hangs cannot spend the budget the provider behind it needs. When every candidate has had its share and none answered, the caller gets `504 deadline_exceeded` with the attempts list, not a 20 second hang. | `tests/unit/test_retry.py::test_a_slow_provider_is_bounded_by_the_deadline`, `tests/unit/test_deadline_budget.py::test_a_slow_provider_cannot_starve_the_one_behind_it`, `tests/unit/test_main.py::test_a_short_deadline_returns_504_with_the_attempts` |
 | A provider dies under load | Error rate over a rolling window opens that provider's breaker, and traffic moves to the next provider without failing the request. | `tests/unit/test_breaker_flow.py`, `tests/unit/test_health_store.py` |
 | The breaker opens | No traffic at all is spent on that provider; the request skips it and records `circuit_open` in the attempts list. | `tests/unit/test_breaker.py`, `tests/unit/test_breaker_flow.py` |
 | The breaker recovers | After a cooldown, a bounded number of real probes go through. It closes only after the configured number of successful probes in a row, and a failed probe reopens it with a longer cooldown. | `tests/unit/test_breaker.py::test_enough_successful_probes_close_the_breaker`, `tests/unit/test_breaker_flow.py` |
@@ -63,7 +63,7 @@ Every row says what the gateway does today and which test proves it. A row that 
 | Every provider in the class is open | A clean `503` that says all breakers are open, with every skipped provider named in the attempts list. The request does not fall through to a provider the class did not choose. | `tests/unit/test_metrics.py::test_every_provider_in_the_class_being_open_is_a_clean_503` |
 | A second worker sees the same state | Breaker state and the health window live in Redis, and every transition is one transaction, so two workers cannot both take the single probe. | `tests/unit/test_health_store.py::test_two_workers_cannot_both_take_the_single_probe`, `::test_a_restarted_process_still_sees_an_open_breaker` |
 | An unfunded provider is in the chain | A 402 or quota error is classified as unfunded: never retried, never counted against the provider's health, and it skips to the next provider instead of ending the request. | `tests/unit/test_chat_router.py::test_an_unfunded_provider_is_skipped_and_the_chain_continues` |
-| A stream breaks mid-answer | The tokens already sent stay sent, so the next provider is asked to continue from that text with the partial answer in the conversation and an instruction not to repeat it. The caller sees one continuous answer, and the final metadata chunk reports the provider that finished and what was tried before it. | `tests/unit/test_streaming.py` |
+| A stream breaks mid-answer | The tokens already sent stay sent, so the next provider is asked to continue from that text with the partial answer in the conversation and an instruction not to repeat it. The caller sees one continuous answer, and the final metadata chunk reports the provider that finished and what was tried before it. Measured with a real provider: two real tokens arrived, the stream broke, the mock finished the answer, and nothing was repeated. | `tests/unit/test_streaming.py`, `tests/unit/test_chaos_drop.py` |
 | A retry after a write | A request with an `Idempotency-Key` claims the key before anything is sent. A repeat returns the stored answer with `X-Idempotency-Replay: true` and never reaches a provider, so a retry cannot repeat a side effect. | `tests/unit/test_idempotency.py::test_the_same_key_twice_makes_one_provider_call` |
 | A duplicate idempotency key | The same key with a different body is a `422 idempotency_key_reused`, not a replay of an answer to a different question. A duplicate while the first is still running gets `409`. Keys are scoped per tenant, so two tenants cannot collide. | `tests/unit/test_idempotency.py` |
 | A tenant over budget | Cost is added to the tenant's spend after every answered request, and the budget is checked before the next one is sent. Over budget answers `429 budget_exceeded` with no provider call, and one tenant running out does not touch another. | `tests/unit/test_budgets.py` |
@@ -103,6 +103,25 @@ ENABLE_CHAOS=true ENABLE_MOCK_PROVIDER=true GATEWAY_API_KEY=<admin> \
 python scripts/chaos_run.py --tenant-key <from add_tenant> --admin-key <admin>
 ```
 
+### The same gateway against a real provider
+
+The chaos run above uses two mock providers, because it measures the gateway's own behaviour under load and a real provider would add its own noise. One run was made against a real provider as well, on 2026-12-28, with the real Gemini key: `gemini` was real, the second provider was the mock, real Redis, real HTTP, request deadline 12 s, provider timeout 10 s, retries 1. Numbers from `/metrics` and from what the caller received.
+
+| What | Result |
+|---|---|
+| 12 requests, real provider healthy | 12 answered, 9 by Gemini and 3 by the mock after a real provider timeout, p50 1848 ms, p95 9088 ms, 3 fallbacks, cost $0.000352 |
+| A real answer, no mock involved | "A circuit breaker automatically interrupts the flow of electricity when it detects an overload or a short circuit to prevent damage and fire.", 13 prompt + 24 completion tokens, $0.00003925 at the prices in `pricing.json` |
+| Real provider broken with chaos | 12 of 12 answered by the mock, 12 fallbacks, p50 107 ms |
+| Every provider broken | 12 of 12 refused `503`, p50 114 ms |
+| Deferrable while broken | 4 of 4 accepted `202` and queued |
+| Recovery after reset | first `200` after 5.77 s, breaker half open then closed |
+| A stream from the real provider | first delta 1201 ms, caller's text `Red, blue` |
+
+Two things this run showed that the mock run could not:
+
+- **The free-tier key is flaky in a way no mock is.** It answers in 0.4 to 0.9 s, then throws `429` quota for a second, and sometimes `503 model experiencing high demand`. The gateway retried those, opened the breaker at an error rate of 0.42, and moved traffic to the mock: the caller saw 12 answers out of 12 where the provider offered 9.
+- **The deadline split was missing.** In the run before the fix, one of those slow real calls used the whole 12 s deadline and the request answered `504` while the mock, which answers in a millisecond, was never tried. That is the defect `tests/unit/test_deadline_budget.py` now covers, and the table above is the same 12 requests after the fix: 12 answers, 3 of them from the fallback.
+
 ## Running it
 
 ```
@@ -139,11 +158,19 @@ Proven, against a mock that drops at a chosen token and against a drop injected 
 - The events, the framing and the `[DONE]` terminator.
 - The provider order, and the breaker being asked before a stream starts.
 - A mid-stream failure being recorded against that provider's health.
-- The partial text reaching the next provider, and the caller seeing one continuous answer with no repeated tokens. Measured over HTTP: gemini sent `mock ` and dropped, openrouter sent `answer from openrouter`, the caller's text was `mock answer from openrouter`, and the metadata chunk reported `attempts: ["gemini:connection_error"]`.
+- The partial text reaching the next provider, and the caller seeing one continuous answer with no repeated tokens.
 
-Not proven, and it needs a real provider key to be:
+Proven with a real provider (Gemini, real key, 2026-12-28):
 
-- A real connection dropping mid-token, and a partial UTF-8 character at the break.
+- A healthy stream: first delta in **1201 ms**, the caller's text was `Red, blue`.
+- A drop injected after two deltas: the caller received `Red,` and ` blue` from the real provider, the stream broke, and the mock finished the answer. The caller's final text was `Red, bluemock answer from mock`, the partial text appears exactly once, and the metadata chunk reported `attempts: ["gemini:connection_error"]`, `fallback_used: true`.
+
+The seam in that text is the mock, not the gateway: the mock only continues its own sentence, so it appends its canned answer instead of finishing Gemini's. A real model reads the assistant message and the instruction, which is the case below that is still unproven.
+
+Not proven:
+
+- A real connection dropping mid-token: the drop above was injected at the boundary, so the network itself was not the thing that broke.
+- A partial UTF-8 character at the break.
 - A real provider obeying the continuation instruction instead of repeating itself. The mock obeys it because it is written to; a real model might not.
 - Usage and cost for a stream, which are estimated from text length until a provider reports real token counts.
 
@@ -153,6 +180,7 @@ Not proven, and it needs a real provider key to be:
 - The class list is the set a class may use. A newly enabled provider is invisible to every class until it is added to `REQUEST_CLASS_PREFERENCES`, which is deliberate: no silent fallthrough to a provider the class never chose.
 - A queued job is retried once per poll, not with its own backoff. The poll interval is the retry cadence.
 - The concurrent load test runs on the in process store, so it needs no Redis server. A load run against a real Redis, with the pool checked for leaks, belongs with the chaos run.
+- The deadline is split across the providers still to be tried, so with several candidates left an attempt gets less than the provider's own timeout. A provider that would have answered in five seconds against a twelve second deadline gets six, not twelve, when one other candidate is behind it. That is the price of never handing the last provider an empty budget.
 - The model ids in `config.py` are unverified against the live providers. Prices come from the published pages recorded in `pricing.json`.
 - Streaming continuation is proven against the mock and against an injected drop, not against a real provider connection. The section above says exactly which parts.
 - Hedged requests are described in `architecture.md` and not built. They are the next optimisation after the chaos endpoint, since hedging roughly doubles spend and needs the cost budget first.
