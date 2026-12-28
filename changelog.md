@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased] - 2026-10-15
 
+### Load test with an injected outage (2026-12-28, branch `step16-load-outage`)
+
+`scripts/load_run.py` runs four phases of the same traffic through the real gateway and a real Redis: baseline, one provider returning 5xx, every provider returning 5xx, then a clean gateway once the fault is cleared. Each phase starts from a flushed Redis and a fresh process, so a phase measures its own fault.
+
+Measured: baseline 120/120 at p50 69.6 ms and p95 210.1 ms; one provider down 120/120 at p50 101.0 ms and p95 276.9 ms; every provider down 0/120, all `503`, p95 298.2 ms; after the fault cleared 120/120 at p95 226.4 ms.
+
+The load is synthetic and the README says so in those words: the providers are mocks, because a free-tier key cannot take this rate. The gateway code, HTTP path, breaker, health window and Redis are real.
+
+
 ### Breaker and health keyed by provider and model (2026-12-28, branch `step15-model-breakers`)
 
 State was keyed by provider name alone, so one retired or rate limited model took every other model on that account out of service with it.

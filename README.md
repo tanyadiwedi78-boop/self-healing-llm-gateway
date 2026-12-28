@@ -88,6 +88,7 @@ Every row says what the gateway does today and which test proves it. A row that 
 | The queue is full | A full queue refuses with `503 queue_full` instead of growing. Work older than `QUEUE_MAX_AGE_SECONDS` is dropped with a reason and answers `410`, never served late. | `tests/unit/test_queue.py::test_a_full_queue_refuses_instead_of_growing`, `::test_work_that_waited_too_long_is_dropped_with_a_reason` |
 | Breaking a provider on purpose | `POST /chaos/inject` makes a named provider fail, answer slowly, or fail a share of calls, at the one boundary every provider call passes through. It needs `ENABLE_CHAOS=true` and the admin key, and the injected latency respects the request deadline like a real slow provider. | `tests/unit/test_chaos.py` |
 | Many users at once | 150 requests in flight together, one provider failing every one: every request answers, every counter adds up exactly, and no request is lost or double counted. | `tests/unit/test_load.py` |
+| Load with an outage in the middle | 120 synthetic requests per phase at 20 concurrent through the real gateway: one provider down answered 120/120 with p95 277 ms against a 210 ms baseline; every provider down answered 0/120, all `503`, in under 300 ms at p95. Load synthetic, gateway and Redis real. | `scripts/load_run.py` |
 
 ## Running it
 
@@ -222,6 +223,33 @@ Now a request claims its worst case before it is sent, in one operation: a Lua s
 The last two rows are not new behaviour, but they are now tested the way they fail: `tests/integration/test_multi_worker_redis.py` starts a real `redis-server` and two real Python processes, because two coroutines in one process share memory and would prove nothing.
 
 The cost of the reservation is a conservative refusal: a request whose worst case does not fit is refused even when its real cost would have. A request that dies between reserving and settling leaves its reservation until the period ends, which is the safe direction for a budget.
+
+## A load test with an outage in the middle (synthetic load)
+
+The load is synthetic. The providers are mocks, because a free-tier key cannot take this request rate and would measure the provider's rate limiter instead of the gateway. Everything else is real: the gateway code, the HTTP path, the breaker and health window, and a real Redis. Each phase starts from a clean gateway and a flushed Redis, so a phase measures its own fault rather than the breaker state the phase before it left behind.
+
+120 requests per phase at 20 concurrent, request body with `max_tokens: 32`, retries 0, health minimum 10 samples, error rate threshold 0.30, breaker cooldown 2 s. Measured 2026-12-28:
+
+| Phase | Answered | Availability | p50 | p95 | Max |
+|---|---|---|---|---|---|
+| Baseline, both providers healthy | 120/120 | 100% | 69.6 ms | 210.1 ms | 218.5 ms |
+| One provider returning 5xx | 120/120 | **100%** | 101.0 ms | 276.9 ms | 283.1 ms |
+| Every provider returning 5xx | 0/120 | **0%**, all `503` | 78.0 ms | 298.2 ms | 316.9 ms |
+| After the fault is cleared, clean gateway | 120/120 | 100% | 64.0 ms | 226.4 ms | 236.8 ms |
+
+What the run says:
+
+- **One provider down costs latency, not availability.** All 120 answered, and p95 moved from 210 ms to 277 ms, because the first requests still pay the broken provider's failure before the breaker opens and the rest go straight to the healthy one.
+- **A total outage is a fast, honest refusal.** 120 of 120 answered `503` rather than hanging; p95 298 ms is how long it took to say no, not a timeout.
+- **Nothing is left behind.** With the fault gone, the clean gateway is back at baseline within noise.
+
+The absolute numbers are higher than the mock's 20 ms because they include the client, the event loop and connection handling at 20 concurrent; the shift between phases is the number that means something.
+
+Reproduce it:
+
+```
+python scripts/load_run.py
+```
 
 ## Known trade-offs
 
