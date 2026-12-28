@@ -412,6 +412,26 @@ What this does not prove: that every provider sends a usage block. One real prov
 
 ---
 
+## 16c. A slow provider, with a fast one available
+
+**What an application sees without a gateway:** the slowest provider sets the latency of every request it answers, and the only defence is a timeout, which turns slow into failed.
+
+**What the gateway does:** with `X-Hedge: on` it sends the request to two providers at once, keeps the first good answer, and cancels the other. The response says `hedged: true`, who lost, and what the losing call cost when that is knowable. The losing call is charged to the tenant's budget as well, because the money is gone whether or not the answer is read.
+
+**Reproduce:**
+
+```
+python scripts/hedge_run.py
+```
+
+Measured on 2026-12-28: 40 requests per phase, 8 concurrent, mocks with injected latency, real Redis. Plain: p50 240.3 ms, p95 383.8 ms, 40 provider calls. Hedged: p50 144.8 ms, p95 164.8 ms, 80 provider calls, winners openrouter 33 and gemini 7. All 40 losing calls were cancelled before they reported usage, so `hedge_waste_known` is false: unknown, not free.
+
+**Proved by:** `tests/unit/test_hedging.py`.
+
+What this does not prove: a real provider losing a race and being billed for a cancelled call. The gateway cannot see that bill, and reports it as unknown rather than as zero. Streams are not hedged.
+
+---
+
 ## 17. What the metrics show
 
 `GET /metrics` carries one series per fact a chaos run needs: `gateway_requests_total{provider, request_class, status}`, `gateway_errors_total{provider, error_type}`, `gateway_fallbacks_total{request_class}`, `gateway_breaker_opens_total{provider}`, `gateway_breaker_state{provider}` (0 closed, 1 half open, 2 open), `gateway_latency_ms{provider, request_class}` as a histogram, `gateway_cost_usd_total{tenant, feature}`, `gateway_queue_depth`, `gateway_queue_enqueued_total`, `gateway_queue_drained_total`, `gateway_queue_dropped_total{reason}`, `gateway_idempotent_replays_total`, `gateway_budget_refusals_total{tenant}`, and `gateway_tool_call_restarts_total{provider}`.

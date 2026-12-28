@@ -22,6 +22,7 @@ from app.schemas.responses import (
     GatewayMetadata,
     UsageResponse,
 )
+from app.services import hedging
 from app.services.cost_service import calculate_cost
 
 logger = logging.getLogger(__name__)
@@ -129,6 +130,11 @@ async def handle_chat(request, meta):
             f"No provider is enabled for the '{meta.request_class}' request class."
         )
 
+    if meta.hedge:
+        hedged = await handle_hedged(request, meta, deadline_at, max_tokens, providers, start)
+        if hedged is not None:
+            return hedged
+
     attempts = []   # failed tries, like "openrouter:rate_limit"
 
     for position, provider in enumerate(providers):
@@ -209,3 +215,85 @@ async def handle_chat(request, meta):
         )
 
     raise AllProvidersFailedError("All providers failed.", attempts=attempts)
+
+
+async def handle_hedged(request, meta, deadline_at, max_tokens, providers, start):
+    """Race two providers and keep the first good answer.
+
+    Returns None when there is nothing to race (fewer than two callable
+    providers), so the caller falls back to the ordinary sequential path instead
+    of failing a request that one provider could still answer.
+    """
+    settings = get_settings()
+    attempts = []
+    candidates = []
+
+    for provider in providers:
+        if not await tracker.allowed(provider.name):
+            attempts.append(f"{provider.name}:circuit_open")
+            metrics.record_attempt(provider.name, meta.request_class, "circuit_open")
+            continue
+        candidates.append(provider)
+        if len(candidates) >= settings.hedge_max_providers:
+            break
+
+    if len(candidates) < 2:
+        logger.warning(
+            f"hedge_skipped request_id={meta.request_id} callable={len(candidates)} "
+            f"reason=not_enough_providers"
+        )
+        return None
+
+    winner, result, losers = await hedging.race(
+        candidates,
+        request,
+        max_tokens,
+        deadline_at,
+        settings.hedge_delay_ms,
+    )
+
+    for entry in losers:
+        if entry["state"] == "failed":
+            attempts.append(f"{entry['provider']}:{getattr(entry['exception'], 'error_type', 'unexpected_error')}")
+            metrics.record_attempt(entry["provider"], meta.request_class, "error")
+            error = entry["exception"]
+            if isinstance(error, GatewayError) and error.counts_against_provider:
+                await tracker.record_failure(entry["provider"], error.error_type)
+        # A cancelled loser did not fail: it lost a race. It is reported in
+        # hedge_losers, not in attempts, so fallback_used stays false for a
+        # request that its first choice answered.
+
+    if winner is None:
+        if attempts and all(attempt.endswith(":circuit_open") for attempt in attempts):
+            raise AllProvidersFailedError(
+                "Every provider for this request class is unavailable: all breakers are open.",
+                attempts=attempts,
+            )
+        raise AllProvidersFailedError("Every provider in the hedge failed.", attempts=attempts)
+
+    await tracker.record_success(winner.name, result.latency_ms)
+    metrics.record_attempt(winner.name, meta.request_class, "ok")
+
+    response = build_response(result, meta, attempts, start)
+    extra_tokens, extra_cost, waste_known = hedging.wasted(losers)
+
+    response.gateway_metadata.hedged = True
+    response.gateway_metadata.hedge_losers = [f"{entry['provider']}:{entry['state']}" for entry in losers]
+    response.gateway_metadata.hedge_extra_tokens = extra_tokens
+    response.gateway_metadata.hedge_extra_cost_usd = extra_cost
+    response.gateway_metadata.hedge_waste_known = waste_known
+
+    metrics.record_hedge(winner.name, losers, extra_tokens, extra_cost)
+
+    # The answer is charged like any other, and the losing call was paid for too,
+    # so it is money spent on this tenant's behalf even though nobody reads it.
+    await spend.get_store().add_spend(meta.tenant_id, response.gateway_metadata.cost_usd)
+    if extra_cost:
+        await spend.get_store().add_spend(meta.tenant_id, extra_cost)
+
+    logger.info(
+        f"hedge_result request_id={meta.request_id} winner={winner.name} "
+        f"losers={response.gateway_metadata.hedge_losers} extra_tokens={extra_tokens} "
+        f"extra_cost_usd={extra_cost} waste_known={waste_known}"
+    )
+    return response

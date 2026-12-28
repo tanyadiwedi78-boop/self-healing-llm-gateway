@@ -107,6 +107,30 @@ STREAM_COST = Counter(
     ["source"],
 )
 
+HEDGED = Counter(
+    "gateway_hedged_requests_total",
+    "Requests sent to more than one provider at once, by the provider that won.",
+    ["winner"],
+)
+
+HEDGE_CANCELLED = Counter(
+    "gateway_hedge_cancelled_total",
+    "Hedged calls cancelled because another provider answered first.",
+    ["provider"],
+)
+
+HEDGE_LOSER_TOKENS = Counter(
+    "gateway_hedge_loser_tokens_total",
+    "Tokens spent on answers that lost the race, where the count was known.",
+    ["provider"],
+)
+
+HEDGE_LOSER_COST = Counter(
+    "gateway_hedge_loser_cost_usd_total",
+    "Money spent on answers that lost the race, where the count was known.",
+    ["provider"],
+)
+
 STATE_VALUES = {"closed": 0, "half_open": 1, "open": 2}
 
 
@@ -164,6 +188,23 @@ def record_budget_refusal(tenant: str) -> None:
 
 def record_tool_call_restart(provider: str) -> None:
     TOOL_CALL_RESTARTS.labels(provider=provider).inc()
+
+
+def record_hedge(winner: str, losers: list[dict], extra_tokens: int, extra_cost: float) -> None:
+    HEDGED.labels(winner=winner).inc()
+
+    completed = [entry for entry in losers if entry["state"] == "completed" and entry["result"] is not None]
+
+    for entry in losers:
+        if entry["state"] == "cancelled":
+            HEDGE_CANCELLED.labels(provider=entry["provider"]).inc()
+        if entry["state"] == "completed" and entry["result"] is not None:
+            result = entry["result"]
+            HEDGE_LOSER_TOKENS.labels(provider=entry["provider"]).inc(
+                result.prompt_tokens + result.completion_tokens
+            )
+            if extra_cost and completed:
+                HEDGE_LOSER_COST.labels(provider=entry["provider"]).inc(extra_cost / len(completed))
 
 
 def record_stream_usage(source: str, prompt_tokens: int, completion_tokens: int, cost_usd: float) -> None:

@@ -30,6 +30,7 @@ def set_behavior(
     tool_call=None,
     bad_tool_json=False,
     report_usage=False,
+    jitter_ms=0,
 ):
     if error is not None and error not in ERROR_TYPES:
         raise ValueError(f"Unknown error name: {error}")
@@ -46,6 +47,8 @@ def set_behavior(
         "bad_tool_json": bad_tool_json,
         # Report token counts on the final stream chunk, like a real provider.
         "report_usage": report_usage,
+        # Extra latency drawn uniformly from 0..jitter_ms, so a run has a tail.
+        "jitter_ms": jitter_ms,
     }
 
 
@@ -109,6 +112,9 @@ async def call_mock(provider, request, timeout_seconds=None):
     latency_ms = behavior.get("latency_ms", 0)
     error = behavior.get("error")
     fail_rate = behavior.get("fail_rate", 1.0)
+
+    if behavior.get("jitter_ms"):
+        latency_ms += random.uniform(0, behavior["jitter_ms"])
 
     start = time.perf_counter()
     delay = latency_ms / 1000

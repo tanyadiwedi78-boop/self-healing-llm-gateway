@@ -3,7 +3,7 @@ from pydantic import ValidationError
 
 from app.core.auth import TenantContext, get_tenant
 from app.core.config import get_settings
-from app.core.exceptions import InvalidMetadataError, MissingMetadataError
+from app.core.exceptions import InvalidMetadataError, InvalidRequestError, MissingMetadataError
 from app.schemas.metadata import RequestMetadata
 
 INVALID_MESSAGE = (
@@ -13,6 +13,10 @@ INVALID_MESSAGE = (
 )
 
 DEADLINE_HEADER = "X-Deadline-Ms"
+HEDGE_HEADER = "X-Hedge"
+
+TRUE_VALUES = {"on", "1", "true", "yes"}
+FALSE_VALUES = {"off", "0", "false", "no", ""}
 
 
 def read_deadline(request: Request) -> int:
@@ -26,6 +30,26 @@ def read_deadline(request: Request) -> int:
         return int(raw)
     except ValueError:
         raise InvalidMetadataError(INVALID_MESSAGE) from None
+
+
+def read_hedge(request: Request) -> bool:
+    """Whether the caller asked for this request to be hedged.
+
+    An unreadable value is refused rather than treated as off, so a caller that
+    asked for the tail-latency protection knows it did not get it.
+    """
+    raw = request.headers.get(HEDGE_HEADER, "").strip().lower()
+    if raw in FALSE_VALUES:
+        return False
+    if raw in TRUE_VALUES:
+        if not get_settings().hedge_enabled:
+            raise InvalidRequestError(
+                "Hedging is not enabled on this gateway. X-Hedge is accepted only when "
+                "HEDGE_ENABLED is true, because it roughly doubles the provider cost of "
+                "every request that uses it."
+            )
+        return True
+    raise InvalidMetadataError(INVALID_MESSAGE)
 
 
 def get_metadata(
@@ -48,6 +72,7 @@ def get_metadata(
             idempotency_key=idempotency_key,
             deadline_ms=read_deadline(request),
             budget_usd=tenant.budget_usd,
+            hedge=read_hedge(request),
         )
     except ValidationError:
         raise InvalidMetadataError(INVALID_MESSAGE) from None

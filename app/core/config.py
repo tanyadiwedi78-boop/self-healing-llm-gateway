@@ -157,6 +157,21 @@ class Settings(BaseSettings):
         description="Budget for a tenant that has none in tenants.json. 0 means no limit.",
     )
 
+    # ---------- Hedging ----------
+    hedge_enabled: bool = Field(
+        default=False,
+        description="Allow a caller to hedge a request across two providers with X-Hedge. "
+        "Off by default because it roughly doubles provider spend for the requests that use it.",
+    )
+    hedge_max_providers: int = Field(
+        default=2,
+        description="How many providers one hedged request may reach.",
+    )
+    hedge_delay_ms: int = Field(
+        default=0,
+        description="How long to wait before starting the second call. Zero races them together.",
+    )
+
     # ---------- Streaming ----------
     stream_include_usage: bool = Field(
         default=True,

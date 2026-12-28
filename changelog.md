@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased] - 2026-10-15
 
+### Hedging, with the cost measured instead of hidden (2026-12-28, branch `step13-hedging`)
+
+`X-Hedge: on` sends one buffered request to two providers, keeps the first good answer and cancels the other. Off by default and refused with a 400 when `HEDGE_ENABLED` is false, so a caller is never told it got protection it did not get.
+
+- The race is real: the loser is cancelled, not awaited. Measured on 40 synthetic requests at 8 concurrent, p95 fell from 383.8 ms to 164.8 ms, and the slowest request from 394.6 ms to 172.6 ms, at 80 provider calls instead of 40.
+- The cost is reported honestly. A loser that finished has its tokens and money counted exactly. A loser that was cancelled is reported as unknown, because the provider may still bill it and the gateway has no token count. 40 of 40 losers in the run were cancelled, so the run reports `hedge_waste_known: false`, not zero.
+- The losing call is charged to the tenant's budget, since the money is spent either way.
+- Hedging a stream is not built, and the README says why.
+
+Ten tests in `tests/unit/test_hedging.py`. Suite 163 → 173.
+
+
 ### Streamed cost from the provider's own usage block (2026-12-28, branch `step12-stream-usage`)
 
 Every streamed answer used to be priced from characters/4 and reported as if that were the cost.

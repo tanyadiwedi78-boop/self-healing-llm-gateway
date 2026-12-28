@@ -35,6 +35,8 @@ REDIS_PORT = 6391
 APP_PORT = 8099
 BASE = f"http://127.0.0.1:{APP_PORT}"
 
+BODY_PROSE = {"messages": [{"role": "user", "content": "Name two colours, comma separated."}]}
+
 WEATHER_TOOL = {
     "type": "function",
     "function": {
@@ -95,6 +97,7 @@ def start_app(env_extra: dict):
         "REQUEST_CLASS_PREFERENCES": '{"interactive":["gemini","mock"],"deferrable":["gemini","mock"]}',
         "ENABLE_MOCK_PROVIDER": "true",
         "ENABLE_CHAOS": "true",
+        "HEDGE_ENABLED": "true",
         "GATEWAY_API_KEY": ADMIN_KEY,
         "MAX_RETRIES": "1",
         "PROVIDER_TIMEOUT_SECONDS": "10",
@@ -224,6 +227,28 @@ def main():
                 "metadata": metadata_of(payloads),
                 "error": next((p["error"] for p in payloads if isinstance(p, dict) and "error" in p), None),
             }
+
+        if not wanted or "hedge" in wanted:
+            # A real provider racing a deliberately slow mock. The point is that
+            # a real answer can win a hedge, and that the losing call is reported
+            # as cancelled with its cost unknown rather than as free.
+            httpx.post(
+                f"{BASE}/chaos/inject",
+                json={"provider": "mock", "latency_ms": 3000},
+                headers={"Authorization": f"Bearer {ADMIN_KEY}", "X-Feature": "hedge"},
+                timeout=10,
+            )
+            hedged = []
+            for _ in range(3):
+                response = post("/v1/chat/completions", BODY_PROSE, **{"X-Hedge": "on"})
+                hedged.append({"status": response.status_code, "metadata": response.json().get("gateway_metadata")})
+                time.sleep(1.2)
+            httpx.post(
+                f"{BASE}/chaos/reset",
+                headers={"Authorization": f"Bearer {ADMIN_KEY}", "X-Feature": "hedge"},
+                timeout=10,
+            )
+            results["hedged_against_slow_mock"] = hedged
 
         if not wanted or "stream" in wanted:
             streamed = []

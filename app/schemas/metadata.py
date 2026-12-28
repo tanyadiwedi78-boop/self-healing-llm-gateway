@@ -26,5 +26,9 @@ class RequestMetadata(BaseModel):
     # when the header is absent.
     deadline_ms: int = Field(default=15_000, ge=100, le=120_000)
 
+    # Send the same request to two providers and take the first good answer.
+    # Costs roughly twice as much for the requests that use it, so it is opt in.
+    hedge: bool = False
+
     # From the tenant, never from a header. None means no limit.
     budget_usd: float | None = None
