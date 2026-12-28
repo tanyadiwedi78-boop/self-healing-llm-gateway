@@ -357,7 +357,7 @@ What this does not prove: a real provider dropping a real connection mid-token (
 
 ## 17. What the metrics show
 
-`GET /metrics` carries one series per fact a chaos run needs: `gateway_requests_total{provider, request_class, status}`, `gateway_errors_total{provider, error_type}`, `gateway_fallbacks_total{request_class}`, `gateway_breaker_opens_total{provider}`, `gateway_breaker_state{provider}` (0 closed, 1 half open, 2 open), `gateway_latency_ms{provider, request_class}` as a histogram, `gateway_cost_usd_total{tenant, feature}`, `gateway_queue_depth`, `gateway_queue_enqueued_total`, `gateway_queue_drained_total`, `gateway_queue_dropped_total{reason}`, and `gateway_idempotent_replays_total`.
+`GET /metrics` carries one series per fact a chaos run needs: `gateway_requests_total{provider, request_class, status}`, `gateway_errors_total{provider, error_type}`, `gateway_fallbacks_total{request_class}`, `gateway_breaker_opens_total{provider}`, `gateway_breaker_state{provider}` (0 closed, 1 half open, 2 open), `gateway_latency_ms{provider, request_class}` as a histogram, `gateway_cost_usd_total{tenant, feature}`, `gateway_queue_depth`, `gateway_queue_enqueued_total`, `gateway_queue_drained_total`, `gateway_queue_dropped_total{reason}`, `gateway_idempotent_replays_total`, and `gateway_budget_refusals_total{tenant}`.
 
 p50 and p95 come from the histogram:
 

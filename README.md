@@ -4,73 +4,9 @@ One service every model call goes through. Applications call it in the OpenAI re
 
 Providers configured today, in fallback order: Gemini, OpenRouter, OpenAI. OpenAI is configured but unfunded, so it sits last and a payment error is never retried.
 
-## The request path
+**A provider can break in the middle of live traffic and the caller does not find out: the gateway retries inside a deadline it owns, moves to the next provider, and only refuses when every provider it is allowed to use is out.**
 
-```
-POST /v1/chat/completions
-  -> tenant from the API key        app/core/auth.py
-  -> feature, request class, deadline, request id    app/middleware/auth.py
-  -> the request class picks the order           app/routing/router.py
-  -> for each provider in that order:
-       breaker says open?          skip, count circuit_open        app/health/breaker.py
-       call with retries inside the deadline                      app/resilience/retry.py
-         retry only retryable errors, jittered backoff, bounded
-       record the outcome in the health window                    app/health/window.py
-       window over threshold? open the breaker
-  -> response with provider, latency, cost and every failed attempt
-  -> every step counted in /metrics            app/observability/metrics.py
-```
-
-Health and breaker state live in Redis, shared by every worker and kept across restarts. When Redis is unreachable the gateway keeps serving with per process state and says so on `/health/ready`.
-
-## How the code is organised
-
-One package per question. If you cannot say which question a file answers, it is in the wrong place.
-
-```
-app/
-  main.py            the app object: routers, /metrics, stores, queue worker
-  core/              what every request shares: settings, error taxonomy, auth, logging
-  middleware/        per request metadata: feature, class, deadline, idempotency key, request id
-  schemas/           the request and response shapes
-  providers/         how a call reaches a provider: registry, LiteLLM client, mock, models
-  routing/           who should serve this request class, in what order
-  resilience/        how long we may keep trying: retries, jitter, the deadline
-  health/            is this provider well: the rolling window, the breaker, and the recorder
-  storage/           where state lives and how workers share it: Redis client, health, idempotency
-  queue/             what happens to work that can wait: the deferrable queue and its worker
-  observability/     what we measure: every series /metrics exposes
-  routers/           the HTTP surface: chat and health, plus marked placeholders
-  services/          the request loop itself, and cost from pricing.json
-docs/failures.md     one section per failure, with the command that reproduces it
-scripts/add_tenant.py  add a tenant, print its key once
-```
-
-The rules that keep it split: `providers/litellm_client.py` is the only file that imports LiteLLM (a test enforces it), `services/gateway_service.py` owns the order of decisions in a request, and nothing outside `storage/` knows whether state is in Redis or in memory.
-
-## Failure scenarios
-
-Every row says what the gateway does today and which test proves it. A row that is not built says so.
-
-| Scenario | What the gateway does | Proved by |
-|---|---|---|
-| A provider fails fast | Retries only retryable errors with jittered backoff inside the request deadline, then falls back to the next provider. The failure goes into the health window. | `tests/unit/test_retry.py`, `tests/unit/test_chat_router.py::test_fallback_is_visible` |
-| A provider fails slowly | One absolute deadline per request, and each attempt gets its share of what is left. With two providers still candidates each gets half, so a provider that hangs cannot spend the budget the provider behind it needs. When every candidate has had its share and none answered, the caller gets `504 deadline_exceeded` with the attempts list, not a 20 second hang. | `tests/unit/test_retry.py::test_a_slow_provider_is_bounded_by_the_deadline`, `tests/unit/test_deadline_budget.py::test_a_slow_provider_cannot_starve_the_one_behind_it`, `tests/unit/test_main.py::test_a_short_deadline_returns_504_with_the_attempts` |
-| A provider dies under load | Error rate over a rolling window opens that provider's breaker, and traffic moves to the next provider without failing the request. | `tests/unit/test_breaker_flow.py`, `tests/unit/test_health_store.py` |
-| The breaker opens | No traffic at all is spent on that provider; the request skips it and records `circuit_open` in the attempts list. | `tests/unit/test_breaker.py`, `tests/unit/test_breaker_flow.py` |
-| The breaker recovers | After a cooldown, a bounded number of real probes go through. It closes only after the configured number of successful probes in a row, and a failed probe reopens it with a longer cooldown. | `tests/unit/test_breaker.py::test_enough_successful_probes_close_the_breaker`, `tests/unit/test_breaker_flow.py` |
-| A cheap class and a latency sensitive class | Each request class carries its own ordered provider list, so interactive traffic goes to the fast provider first and deferrable traffic to the cheap one first. A provider that is not in the class list is not a fallback for that class. | `tests/unit/test_router.py`, `tests/unit/test_metrics.py::test_the_class_decides_the_order` |
-| Every provider in the class is open | A clean `503` that says all breakers are open, with every skipped provider named in the attempts list. The request does not fall through to a provider the class did not choose. | `tests/unit/test_metrics.py::test_every_provider_in_the_class_being_open_is_a_clean_503` |
-| A second worker sees the same state | Breaker state and the health window live in Redis, and every transition is one transaction, so two workers cannot both take the single probe. | `tests/unit/test_health_store.py::test_two_workers_cannot_both_take_the_single_probe`, `::test_a_restarted_process_still_sees_an_open_breaker` |
-| An unfunded provider is in the chain | A 402 or quota error is classified as unfunded: never retried, never counted against the provider's health, and it skips to the next provider instead of ending the request. | `tests/unit/test_chat_router.py::test_an_unfunded_provider_is_skipped_and_the_chain_continues` |
-| A stream breaks mid-answer | The tokens already sent stay sent, so the next provider is asked to continue from that text with the partial answer in the conversation and an instruction not to repeat it. The caller sees one continuous answer, and the final metadata chunk reports the provider that finished and what was tried before it. Measured with a real provider: two real tokens arrived, the stream broke, the mock finished the answer, and nothing was repeated. | `tests/unit/test_streaming.py`, `tests/unit/test_chaos_drop.py` |
-| A retry after a write | A request with an `Idempotency-Key` claims the key before anything is sent. A repeat returns the stored answer with `X-Idempotency-Replay: true` and never reaches a provider, so a retry cannot repeat a side effect. | `tests/unit/test_idempotency.py::test_the_same_key_twice_makes_one_provider_call` |
-| A duplicate idempotency key | The same key with a different body is a `422 idempotency_key_reused`, not a replay of an answer to a different question. A duplicate while the first is still running gets `409`. Keys are scoped per tenant, so two tenants cannot collide. | `tests/unit/test_idempotency.py` |
-| A tenant over budget | Cost is added to the tenant's spend after every answered request, and the budget is checked before the next one is sent. Over budget answers `429 budget_exceeded` with no provider call, and one tenant running out does not touch another. | `tests/unit/test_budgets.py` |
-| Deferrable work during an outage | Interactive callers get a `503` at once. Deferrable work is accepted with `202` and a request id, waits on a bounded queue, and is served when a provider returns; the caller collects it from `GET /v1/requests/{id}`. | `tests/unit/test_queue.py::test_queued_work_is_served_when_a_provider_returns` |
-| The queue is full | A full queue refuses with `503 queue_full` instead of growing. Work older than `QUEUE_MAX_AGE_SECONDS` is dropped with a reason and answers `410`, never served late. | `tests/unit/test_queue.py::test_a_full_queue_refuses_instead_of_growing`, `::test_work_that_waited_too_long_is_dropped_with_a_reason` |
-| Breaking a provider on purpose | `POST /chaos/inject` makes a named provider fail, answer slowly, or fail a share of calls, at the one boundary every provider call passes through. It needs `ENABLE_CHAOS=true` and the admin key, and the injected latency respects the request deadline like a real slow provider. | `tests/unit/test_chaos.py` |
-| Many users at once | 150 requests in flight together, one provider failing every one: every request answers, every counter adds up exactly, and no request is lost or double counted. | `tests/unit/test_load.py` |
+Everything below is measured on this repo by running it, and each row names the test that proves it.
 
 ## Chaos run
 
@@ -121,6 +57,30 @@ Two things this run showed that the mock run could not:
 
 - **The free-tier key is flaky in a way no mock is.** It answers in 0.4 to 0.9 s, then throws `429` quota for a second, and sometimes `503 model experiencing high demand`. The gateway retried those, opened the breaker at an error rate of 0.42, and moved traffic to the mock: the caller saw 12 answers out of 12 where the provider offered 9.
 - **The deadline split was missing.** In the run before the fix, one of those slow real calls used the whole 12 s deadline and the request answered `504` while the mock, which answers in a millisecond, was never tried. That is the defect `tests/unit/test_deadline_budget.py` now covers, and the table above is the same 12 requests after the fix: 12 answers, 3 of them from the fallback.
+
+## Failure scenarios
+
+Every row says what the gateway does today and which test proves it. A row that is not built says so.
+
+| Scenario | What the gateway does | Proved by |
+|---|---|---|
+| A provider fails fast | Retries only retryable errors with jittered backoff inside the request deadline, then falls back to the next provider. The failure goes into the health window. | `tests/unit/test_retry.py`, `tests/unit/test_chat_router.py::test_fallback_is_visible` |
+| A provider fails slowly | One absolute deadline per request, and each attempt gets its share of what is left. With two providers still candidates each gets half, so a provider that hangs cannot spend the budget the provider behind it needs. When every candidate has had its share and none answered, the caller gets `504 deadline_exceeded` with the attempts list, not a 20 second hang. | `tests/unit/test_retry.py::test_a_slow_provider_is_bounded_by_the_deadline`, `tests/unit/test_deadline_budget.py::test_a_slow_provider_cannot_starve_the_one_behind_it`, `tests/unit/test_main.py::test_a_short_deadline_returns_504_with_the_attempts` |
+| A provider dies under load | Error rate over a rolling window opens that provider's breaker, and traffic moves to the next provider without failing the request. | `tests/unit/test_breaker_flow.py`, `tests/unit/test_health_store.py` |
+| The breaker opens | No traffic at all is spent on that provider; the request skips it and records `circuit_open` in the attempts list. | `tests/unit/test_breaker.py`, `tests/unit/test_breaker_flow.py` |
+| The breaker recovers | After a cooldown, a bounded number of real probes go through. It closes only after the configured number of successful probes in a row, and a failed probe reopens it with a longer cooldown. | `tests/unit/test_breaker.py::test_enough_successful_probes_close_the_breaker`, `tests/unit/test_breaker_flow.py` |
+| A cheap class and a latency sensitive class | Each request class carries its own ordered provider list, so interactive traffic goes to the fast provider first and deferrable traffic to the cheap one first. A provider that is not in the class list is not a fallback for that class. | `tests/unit/test_router.py`, `tests/unit/test_metrics.py::test_the_class_decides_the_order` |
+| Every provider in the class is open | A clean `503` that says all breakers are open, with every skipped provider named in the attempts list. The request does not fall through to a provider the class did not choose. | `tests/unit/test_metrics.py::test_every_provider_in_the_class_being_open_is_a_clean_503` |
+| A second worker sees the same state | Breaker state and the health window live in Redis, and every transition is one transaction, so two workers cannot both take the single probe. | `tests/unit/test_health_store.py::test_two_workers_cannot_both_take_the_single_probe`, `::test_a_restarted_process_still_sees_an_open_breaker` |
+| An unfunded provider is in the chain | A 402 or quota error is classified as unfunded: never retried, never counted against the provider's health, and it skips to the next provider instead of ending the request. | `tests/unit/test_chat_router.py::test_an_unfunded_provider_is_skipped_and_the_chain_continues` |
+| A stream breaks mid-answer | The tokens already sent stay sent, so the next provider is asked to continue from that text with the partial answer in the conversation and an instruction not to repeat it. The caller sees one continuous answer, and the final metadata chunk reports the provider that finished and what was tried before it. Measured with a real provider: two real tokens arrived, the stream broke, the mock finished the answer, and nothing was repeated. | `tests/unit/test_streaming.py`, `tests/unit/test_chaos_drop.py` |
+| A retry after a write | A request with an `Idempotency-Key` claims the key before anything is sent. A repeat returns the stored answer with `X-Idempotency-Replay: true` and never reaches a provider, so a retry cannot repeat a side effect. | `tests/unit/test_idempotency.py::test_the_same_key_twice_makes_one_provider_call` |
+| A duplicate idempotency key | The same key with a different body is a `422 idempotency_key_reused`, not a replay of an answer to a different question. A duplicate while the first is still running gets `409`. Keys are scoped per tenant, so two tenants cannot collide. | `tests/unit/test_idempotency.py` |
+| A tenant over budget | Cost is added to the tenant's spend after every answered request, and the budget is checked before the next one is sent. Over budget answers `429 budget_exceeded` with no provider call, and one tenant running out does not touch another. | `tests/unit/test_budgets.py` |
+| Deferrable work during an outage | Interactive callers get a `503` at once. Deferrable work is accepted with `202` and a request id, waits on a bounded queue, and is served when a provider returns; the caller collects it from `GET /v1/requests/{id}`. | `tests/unit/test_queue.py::test_queued_work_is_served_when_a_provider_returns` |
+| The queue is full | A full queue refuses with `503 queue_full` instead of growing. Work older than `QUEUE_MAX_AGE_SECONDS` is dropped with a reason and answers `410`, never served late. | `tests/unit/test_queue.py::test_a_full_queue_refuses_instead_of_growing`, `::test_work_that_waited_too_long_is_dropped_with_a_reason` |
+| Breaking a provider on purpose | `POST /chaos/inject` makes a named provider fail, answer slowly, or fail a share of calls, at the one boundary every provider call passes through. It needs `ENABLE_CHAOS=true` and the admin key, and the injected latency respects the request deadline like a real slow provider. | `tests/unit/test_chaos.py` |
+| Many users at once | 150 requests in flight together, one provider failing every one: every request answers, every counter adds up exactly, and no request is lost or double counted. | `tests/unit/test_load.py` |
 
 ## Running it
 
@@ -187,4 +147,4 @@ Not proven:
 
 ## Metrics
 
-`GET /metrics` exposes, per provider and per request class: request attempts by outcome, errors by type, fallbacks, breaker opens, breaker state as a gauge, request latency as a histogram (p50 and p95 through `histogram_quantile`), cost by tenant and feature, queue depth, jobs enqueued, drained and dropped by reason, and idempotent replays. That is the set a chaos run is read from, so the before and after table is measured rather than described.
+`GET /metrics` exposes, per provider and per request class: request attempts by outcome, errors by type, fallbacks, breaker opens, breaker state as a gauge, request latency as a histogram (p50 and p95 through `histogram_quantile`), cost by tenant and feature, queue depth, jobs enqueued, drained and dropped by reason, idempotent replays, and budget refusals by tenant. That is the set a chaos run is read from, so the before and after table is measured rather than described.

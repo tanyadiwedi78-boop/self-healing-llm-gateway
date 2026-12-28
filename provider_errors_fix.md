@@ -1,5 +1,7 @@
 # Provider test errors: root causes and fixes
 
+> Historical note (2026-12-28): this records provider errors seen before the provider set was reduced to Gemini, OpenRouter and OpenAI. Groq is no longer configured, so the `GROQ_*` steps below no longer apply.
+
 ## What was failing
 
 I checked the provider test and the actual runtime errors were caused by three separate things:

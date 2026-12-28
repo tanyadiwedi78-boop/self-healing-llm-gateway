@@ -22,7 +22,7 @@ Also measured in that run: 12 requests, real provider healthy, 12 answered (9 re
 | # | Decision | Why |
 |---|----------|-----|
 | 1 | LiteLLM is used only as a translator (`acompletion`, `num_retries=0`, no Router) | Retry, fallback, health, and breaker logic are the core of the project, so they are our own code |
-| 2 | Three providers: OpenAI, Groq, Gemini | Failover needs at least two alternatives, and hedging needs a third |
+| 2 | Three providers: OpenAI, Groq, Gemini | Failover needs at least two alternatives, and hedging needs a third. Updated 2026-12-28: the set is Gemini, OpenRouter and OpenAI. Groq is gone, OpenRouter took its place, and OpenAI sits last because it is configured but unfunded. |
 | 3 | Health window is time-based (60s), not count-based | Old samples must not affect health during quiet periods |
 | 4 | Minimum 10 samples before error rate can trip the breaker | One failed request out of one must not open the breaker |
 | 5 | Errors carry `counts_against_provider` | A bad request from a user must not make a provider look unhealthy |

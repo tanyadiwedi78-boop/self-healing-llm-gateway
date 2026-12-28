@@ -123,3 +123,23 @@ def test_two_workers_cannot_both_take_the_single_probe():
     second_allowed = asyncio.run(second.breaker_acquire("gemini"))
 
     assert [first_allowed, second_allowed] == [True, False]
+
+
+def test_an_unreachable_redis_falls_back_to_the_memory_store(monkeypatch):
+    # The README says the gateway keeps serving with per process state when
+    # Redis is down, and that /health/ready says so. This is that claim.
+    import asyncio
+
+    from app.health import tracker
+    from app.storage import health_store, redis_client
+
+    async def unreachable():
+        return False
+
+    monkeypatch.setattr(redis_client, "connect", unreachable)
+    monkeypatch.setattr(health_store, "_store", None)
+
+    asyncio.run(health_store.init_store())
+
+    assert isinstance(health_store.get_store(), MemoryHealthStore)
+    assert asyncio.run(tracker.summary())["store"] == "memory"

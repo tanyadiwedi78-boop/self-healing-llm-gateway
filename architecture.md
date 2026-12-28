@@ -1,3 +1,4 @@
+> This is the original design document, kept as written. The README's Status section is the record of what is actually built and what each claim rests on. Where the plan below names Groq, the provider set is now Gemini, OpenRouter and OpenAI.
 
 ## Self-Healing LLM Gateway
 **Python · LiteLLM · FastAPI · Redis · Prometheus · Grafana**  
