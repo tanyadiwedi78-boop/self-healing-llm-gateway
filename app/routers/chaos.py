@@ -24,6 +24,7 @@ class ChaosRule(BaseModel):
     error: str | None = None
     latency_ms: int = Field(default=0, ge=0, le=60_000)
     fail_rate: float = Field(default=1.0, ge=0.0, le=1.0)
+    drop_after: int | None = Field(default=None, ge=0, le=10_000)
 
 
 def check_enabled() -> None:
@@ -40,6 +41,7 @@ async def inject(rule: ChaosRule, admin: TenantContext = Depends(require_admin))
             error=rule.error,
             latency_ms=rule.latency_ms,
             fail_rate=rule.fail_rate,
+            drop_after=rule.drop_after,
         )
     except ValueError as error:
         raise InvalidRequestError(str(error)) from None

@@ -125,3 +125,52 @@ async def call_provider(
         f"tokens={result.prompt_tokens}+{result.completion_tokens}"
     )
     return result
+
+async def stream_provider(
+    provider: Provider,
+    request: ChatRequest,
+    max_tokens: int,
+    timeout_seconds: float | None = None,
+):
+    """Yield text deltas from a real provider.
+
+    A failure in the middle of the stream surfaces as a GatewayError from the
+    loop, exactly like a failure before the first token, so the caller can
+    continue on another provider with whatever text it already has.
+    """
+    timeout = timeout_seconds if timeout_seconds is not None else provider.timeout_seconds
+
+    api_key = provider.api_key.get_secret_value()
+    messages = [message.model_dump() for message in request.messages]
+
+    options = {"max_tokens": max_tokens}
+    if request.temperature is not None:
+        options["temperature"] = request.temperature
+
+    try:
+        response = await litellm.acompletion(
+            model=provider.model,
+            messages=messages,
+            api_key=api_key,
+            timeout=timeout,
+            num_retries=0,
+            stream=True,
+            **options,
+        )
+
+        async for part in response:
+            choices = getattr(part, "choices", None)
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            text = getattr(delta, "content", None) if delta is not None else None
+            if text:
+                yield text
+
+    except Exception as exc:
+        error = convert_error(exc, provider.name, api_key)
+        logger.warning(
+            f"provider_stream_failed provider={provider.name} error_type={error.error_type} "
+            f"detail={error.message}"
+        )
+        raise error from exc

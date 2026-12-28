@@ -3,7 +3,7 @@ import random
 import time
 
 from app.core import exceptions as errors
-from app.providers.models import CallResult
+from app.providers.models import CONTINUE_PROMPT, CallResult
 
 ERROR_TYPES = {
     "rate_limit": errors.RateLimitError,
@@ -20,10 +20,16 @@ ERROR_TYPES = {
 behaviors = {}   # provider name -> how it behaves now
 
 
-def set_behavior(name, latency_ms=0, error=None, fail_rate=1.0):
+def set_behavior(name, latency_ms=0, error=None, fail_rate=1.0, drop_after=None):
     if error is not None and error not in ERROR_TYPES:
         raise ValueError(f"Unknown error name: {error}")
-    behaviors[name] = {"latency_ms": latency_ms, "error": error, "fail_rate": fail_rate}
+    behaviors[name] = {
+        "latency_ms": latency_ms,
+        "error": error,
+        "fail_rate": fail_rate,
+        # Streaming only: break the stream after this many tokens.
+        "drop_after": drop_after,
+    }
 
 
 def reset_behaviors():
@@ -66,3 +72,44 @@ async def call_mock(provider, request, timeout_seconds=None):
         completion_tokens=len(answer.split()),
         latency_ms=(time.perf_counter() - start) * 1000,
     )
+
+
+def words_already_said(request) -> list[str]:
+    """What a continuation request says was already written.
+
+    A real provider reads the assistant message and the instruction; the mock
+    reads the same two messages, so a test can see a clean continuation rather
+    than a second answer glued on.
+    """
+    messages = request.messages
+    if len(messages) < 2:
+        return []
+    if messages[-1].content != CONTINUE_PROMPT:
+        return []
+    if messages[-2].role != "assistant":
+        return []
+    return messages[-2].content.split()
+
+
+async def stream_mock(provider, request, timeout_seconds=None):
+    """A mock stream, with an optional drop part way through."""
+    behavior = behaviors.get(provider.name, {})
+    error = behavior.get("error")
+    fail_rate = behavior.get("fail_rate", 1.0)
+    drop_after = behavior.get("drop_after")
+
+    if error is not None and random.random() < fail_rate:
+        raise ERROR_TYPES[error](f"mock {error}", provider=provider.name)
+
+    answer = f"mock answer from {provider.name}"
+    words = answer.split(" ")
+    already = words_already_said(request)
+    if already and words[:len(already)] == already:
+        # Continue, do not repeat: send only what is still missing.
+        words = words[len(already):]
+    tokens = words
+    for index, token in enumerate(tokens):
+        if drop_after is not None and index >= drop_after:
+            raise errors.ProviderConnectionError("mock stream dropped", provider=provider.name)
+        await asyncio.sleep(0)
+        yield token + (" " if index < len(tokens) - 1 else "")

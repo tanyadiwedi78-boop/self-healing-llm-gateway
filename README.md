@@ -63,6 +63,7 @@ Every row says what the gateway does today and which test proves it. A row that 
 | Every provider in the class is open | A clean `503` that says all breakers are open, with every skipped provider named in the attempts list. The request does not fall through to a provider the class did not choose. | `tests/unit/test_metrics.py::test_every_provider_in_the_class_being_open_is_a_clean_503` |
 | A second worker sees the same state | Breaker state and the health window live in Redis, and every transition is one transaction, so two workers cannot both take the single probe. | `tests/unit/test_health_store.py::test_two_workers_cannot_both_take_the_single_probe`, `::test_a_restarted_process_still_sees_an_open_breaker` |
 | An unfunded provider is in the chain | A 402 or quota error is classified as unfunded: never retried, never counted against the provider's health, and it skips to the next provider instead of ending the request. | `tests/unit/test_chat_router.py::test_an_unfunded_provider_is_skipped_and_the_chain_continues` |
+| A stream breaks mid-answer | The tokens already sent stay sent, so the next provider is asked to continue from that text with the partial answer in the conversation and an instruction not to repeat it. The caller sees one continuous answer, and the final metadata chunk reports the provider that finished and what was tried before it. | `tests/unit/test_streaming.py` |
 | A retry after a write | A request with an `Idempotency-Key` claims the key before anything is sent. A repeat returns the stored answer with `X-Idempotency-Replay: true` and never reaches a provider, so a retry cannot repeat a side effect. | `tests/unit/test_idempotency.py::test_the_same_key_twice_makes_one_provider_call` |
 | A duplicate idempotency key | The same key with a different body is a `422 idempotency_key_reused`, not a replay of an answer to a different question. A duplicate while the first is still running gets `409`. Keys are scoped per tenant, so two tenants cannot collide. | `tests/unit/test_idempotency.py` |
 | A tenant over budget | Cost is added to the tenant's spend after every answered request, and the budget is checked before the next one is sent. Over budget answers `429 budget_exceeded` with no provider call, and one tenant running out does not touch another. | `tests/unit/test_budgets.py` |
@@ -125,9 +126,26 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions \
 
 ## Status
 
-Built and tested: request path, tenant auth, metadata, deadlines, retries with backoff and jitter, provider fallback, per class routing, Redis health window, circuit breaker with half open probes and stated recovery, idempotency keys, the deferrable queue with result collection, per tenant budgets, Prometheus metrics, per provider pricing, and a concurrent load test.
+Built and tested: request path, tenant auth, metadata, deadlines, retries with backoff and jitter, provider fallback, per class routing, Redis health window, circuit breaker with half open probes and stated recovery, idempotency keys, the deferrable queue with result collection, per tenant budgets, streaming with mid-stream continuation, chaos injection, Prometheus metrics, per provider pricing, and a concurrent load test.
 
-Next, in order: streaming with mid-stream fallback, then the demo recording. The chaos run is done and its measured numbers are above.
+Next: the ninety second demo recording, and hedging after that.
+
+## Streaming: what is proven and what is not
+
+A stream that breaks after forty tokens cannot be retried from the beginning, so the fallback continues: the partial answer goes into the conversation as an assistant message, plus an instruction not to repeat what is already written, and the next provider writes the rest.
+
+Proven, against a mock that drops at a chosen token and against a drop injected through `/chaos/inject`:
+
+- The events, the framing and the `[DONE]` terminator.
+- The provider order, and the breaker being asked before a stream starts.
+- A mid-stream failure being recorded against that provider's health.
+- The partial text reaching the next provider, and the caller seeing one continuous answer with no repeated tokens. Measured over HTTP: gemini sent `mock ` and dropped, openrouter sent `answer from openrouter`, the caller's text was `mock answer from openrouter`, and the metadata chunk reported `attempts: ["gemini:connection_error"]`.
+
+Not proven, and it needs a real provider key to be:
+
+- A real connection dropping mid-token, and a partial UTF-8 character at the break.
+- A real provider obeying the continuation instruction instead of repeating itself. The mock obeys it because it is written to; a real model might not.
+- Usage and cost for a stream, which are estimated from text length until a provider reports real token counts.
 
 ## Known trade-offs
 
@@ -136,6 +154,7 @@ Next, in order: streaming with mid-stream fallback, then the demo recording. The
 - A queued job is retried once per poll, not with its own backoff. The poll interval is the retry cadence.
 - The concurrent load test runs on the in process store, so it needs no Redis server. A load run against a real Redis, with the pool checked for leaks, belongs with the chaos run.
 - The model ids in `config.py` are unverified against the live providers. Prices come from the published pages recorded in `pricing.json`.
+- Streaming continuation is proven against the mock and against an injected drop, not against a real provider connection. The section above says exactly which parts.
 - Hedged requests are described in `architecture.md` and not built. They are the next optimisation after the chaos endpoint, since hedging roughly doubles spend and needs the cost budget first.
 
 ## Metrics

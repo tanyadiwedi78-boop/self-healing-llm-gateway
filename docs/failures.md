@@ -322,7 +322,34 @@ curl -X POST localhost:8000/chaos/reset -H "Authorization: Bearer $ADMIN"
 
 ---
 
-## 16. What the metrics show
+## 16. A stream breaks mid-answer
+
+**What an application sees without a gateway:** half an answer, then a broken connection, and no way to resume. A retry would repeat the first half.
+
+**What the gateway does:** the tokens already sent stay sent. The partial answer is added to the conversation as an assistant message with an instruction not to repeat what is already written, and the next provider in the class order writes the rest. The caller sees one continuous stream, and the final chunk reports which provider finished and what was tried before it.
+
+**Reproduce:** with the demo app running with chaos enabled:
+
+```
+curl -X POST localhost:8000/chaos/inject -H "Authorization: Bearer $ADMIN" \
+  -H "Content-Type: application/json" -d '{"provider": "gemini", "drop_after": 1}'
+
+curl -N localhost:8000/v1/chat/completions -H "Authorization: Bearer $KEY" \
+  -H "X-Feature: stream" -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"hi"}],"stream":true}'
+```
+
+Measured over HTTP on this repo: gemini sent `mock ` and dropped, openrouter sent `answer from openrouter`, the caller's text was `mock answer from openrouter`, and the metadata chunk read `attempts: ["gemini:connection_error"]`, `fallback_used: true`.
+
+Two combinations are refused on purpose: a stream cannot carry an `Idempotency-Key` (a stream cannot be stored and replayed), and a stream is interactive only (a queued stream would have nobody left to stream to).
+
+**Proved by:** `tests/unit/test_streaming.py`.
+
+What this does not prove: a real provider dropping a real connection mid-token, a partial UTF-8 character at the break, or a real model obeying the continuation instruction. Those need a real key, and the README says so in the same words.
+
+---
+
+## 17. What the metrics show
 
 `GET /metrics` carries one series per fact a chaos run needs: `gateway_requests_total{provider, request_class, status}`, `gateway_errors_total{provider, error_type}`, `gateway_fallbacks_total{request_class}`, `gateway_breaker_opens_total{provider}`, `gateway_breaker_state{provider}` (0 closed, 1 half open, 2 open), `gateway_latency_ms{provider, request_class}` as a histogram, `gateway_cost_usd_total{tenant, feature}`, `gateway_queue_depth`, `gateway_queue_enqueued_total`, `gateway_queue_drained_total`, `gateway_queue_dropped_total{reason}`, and `gateway_idempotent_replays_total`.
 

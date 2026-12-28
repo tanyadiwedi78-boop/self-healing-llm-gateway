@@ -19,3 +19,11 @@ class CallResult(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     latency_ms: float = 0.0        
+
+# The instruction a continuation carries. It lives here because both the
+# streaming service (which writes it) and the mock (which has to obey it, so a
+# test can see a clean continuation) need the same string.
+CONTINUE_PROMPT = (
+    "Continue the answer from exactly where it stopped. Do not repeat any word "
+    "that is already written."
+)

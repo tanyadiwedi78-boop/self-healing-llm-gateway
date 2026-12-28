@@ -33,7 +33,13 @@ ERROR_TYPES = {
 rules = {}   # provider name -> {"error": str|None, "latency_ms": int, "fail_rate": float}
 
 
-def set_rule(provider: str, error: str | None = None, latency_ms: int = 0, fail_rate: float = 1.0) -> dict:
+def set_rule(
+    provider: str,
+    error: str | None = None,
+    latency_ms: int = 0,
+    fail_rate: float = 1.0,
+    drop_after: int | None = None,
+) -> dict:
     if error is not None and error not in ERROR_TYPES:
         raise ValueError(f"Unknown error name: {error}")
 
@@ -41,9 +47,20 @@ def set_rule(provider: str, error: str | None = None, latency_ms: int = 0, fail_
         "error": error,
         "latency_ms": latency_ms,
         "fail_rate": fail_rate,
+        # Streaming only: break the stream after this many deltas.
+        "drop_after": drop_after,
     }
-    logger.warning(f"chaos_rule_set provider={provider} error={error} latency_ms={latency_ms} fail_rate={fail_rate}")
+    logger.warning(
+        f"chaos_rule_set provider={provider} error={error} latency_ms={latency_ms} "
+        f"fail_rate={fail_rate} drop_after={drop_after}"
+    )
     return rules[provider]
+
+
+def rule_for(provider: str) -> dict | None:
+    if not get_settings().enable_chaos:
+        return None
+    return rules.get(provider)
 
 
 def reset() -> None:

@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.core.auth import TenantContext, get_tenant
 from app.core.config import get_settings
@@ -18,7 +18,8 @@ from app.observability import metrics
 from app.queue import deferrable
 from app.schemas.metadata import RequestMetadata
 from app.schemas.requests import ChatRequest
-from app.services.gateway_service import handle_chat
+from app.services.gateway_service import check_budget, handle_chat
+from app.services import stream_service
 from app.storage import idempotency
 
 router = APIRouter(prefix="/v1")
@@ -37,8 +38,6 @@ def check_size(body):
 
 async def run_request(body, meta):
     """Answer one request. Returns (status, payload, headers)."""
-    if body.stream:
-        raise InvalidRequestError("Streaming is not supported yet.")
 
     try:
         result = await handle_chat(body, meta)
@@ -103,11 +102,32 @@ async def chat_completions(
 ):
     check_size(body)
 
+    if body.stream:
+        return await stream_response(body, meta)
+
     if meta.idempotency_key:
         return await with_idempotency(body, meta)
 
     status, payload, headers = await run_request(body, meta)
     return JSONResponse(status_code=status, content=payload, headers=headers)
+
+
+async def stream_response(body, meta):
+    # A stream cannot be stored and replayed, and a queued stream would have
+    # nobody left to stream to, so both combinations are refused up front.
+    if meta.idempotency_key:
+        raise InvalidRequestError("An Idempotency-Key cannot be used with stream=true.")
+
+    if meta.request_class != "interactive":
+        raise InvalidRequestError("stream=true is only available for the interactive class.")
+
+    await check_budget(meta)
+
+    return StreamingResponse(
+        stream_service.stream_chat(body, meta),
+        media_type="text/event-stream",
+        headers={"X-Request-Id": meta.request_id, "Cache-Control": "no-cache"},
+    )
 
 
 @router.get("/requests/{request_id}")

@@ -119,11 +119,13 @@ def test_too_many_characters():
     assert response.status_code == 413
 
 
-def test_streaming_is_refused():
+def test_streaming_is_answered_as_events():
+    # The streaming path itself has its own file; this only checks the router
+    # sends it there instead of refusing it.
     body = {"messages": [{"role": "user", "content": "hi"}], "stream": True}
     response = make_client().post("/v1/chat/completions", json=body, headers=GOOD_HEADERS)
-    assert response.status_code == 400
-    assert response.json()["error"]["type"] == "invalid_request"
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
 
 def test_an_unfunded_provider_is_skipped_and_the_chain_continues(monkeypatch):
     # OpenAI has no credit. That is a billing fact, not the provider's health,
