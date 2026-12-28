@@ -47,6 +47,7 @@ def get_metadata(
             request_class=request_class,
             idempotency_key=idempotency_key,
             deadline_ms=read_deadline(request),
+            budget_usd=tenant.budget_usd,
         )
     except ValidationError:
         raise InvalidMetadataError(INVALID_MESSAGE) from None

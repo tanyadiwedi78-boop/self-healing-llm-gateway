@@ -14,15 +14,13 @@ import json
 import logging
 import time
 
-from redis.exceptions import WatchError
-
 from app.core.config import get_settings
 from app.storage import redis_client
 
 logger = logging.getLogger(__name__)
 
 QUEUE_KEY = "gw:queue"
-MAX_TRANSACTION_ATTEMPTS = 5
+COUNT_KEY = "gw:queue:count"
 
 
 def result_key(request_id: str) -> str:
@@ -53,6 +51,10 @@ class MemoryQueue:
     async def depth(self) -> int:
         return len(self.jobs)
 
+    async def reconcile(self) -> int:
+        # Nothing to reconcile: the list is the count.
+        return len(self.jobs)
+
     async def record_result(self, request_id: str, payload: dict) -> None:
         expires_at = time.time() + get_settings().queue_result_ttl_seconds
         self.results[request_id] = (expires_at, payload)
@@ -79,37 +81,42 @@ class RedisQueue:
         self.client = client or redis_client.get_client()
 
     async def push(self, job: dict) -> bool:
-        # WATCH keeps the depth check and the write in one transaction, so two
-        # workers cannot both see room for the last slot.
-        for _ in range(MAX_TRANSACTION_ATTEMPTS):
-            try:
-                async with self.client.pipeline(transaction=True) as pipe:
-                    await pipe.watch(QUEUE_KEY)
-                    depth = await pipe.llen(QUEUE_KEY)
-                    if depth >= get_settings().queue_max_depth:
-                        await pipe.unwatch()
-                        return False
-                    pipe.multi()
-                    pipe.rpush(QUEUE_KEY, json.dumps(job))
-                    await pipe.execute()
-                    return True
-            except WatchError:
-                continue
+        # Admission is one INCR, which is atomic on its own: no WATCH retries to
+        # exhaust under load, and no reading a depth that another client is
+        # about to change. The counter is the number of admitted jobs, not the
+        # list length, so it can be trusted for the decision.
+        count = await self.client.incr(COUNT_KEY)
+        if count > get_settings().queue_max_depth:
+            await self.client.decr(COUNT_KEY)
+            return False
 
-        logger.warning("queue_push_contended")
-        return False
+        await self.client.rpush(QUEUE_KEY, json.dumps(job))
+        return True
 
     async def push_front(self, job: dict) -> None:
+        # The worker putting a job back re-admits it, so it takes a slot again.
+        await self.client.incr(COUNT_KEY)
         await self.client.lpush(QUEUE_KEY, json.dumps(job))
 
     async def pop(self) -> dict | None:
         raw = await self.client.lpop(QUEUE_KEY)
         if raw is None:
             return None
+
+        left = await self.client.decr(COUNT_KEY)
+        if left < 0:
+            # The counter drifted (a crash between INCR and RPUSH). Clamp it.
+            await self.client.set(COUNT_KEY, 0)
         return json.loads(raw)
 
     async def depth(self) -> int:
         return await self.client.llen(QUEUE_KEY)
+
+    async def reconcile(self) -> int:
+        # Called at startup: the list is the truth, the counter follows it.
+        depth = await self.client.llen(QUEUE_KEY)
+        await self.client.set(COUNT_KEY, depth)
+        return depth
 
     async def record_result(self, request_id: str, payload: dict) -> None:
         await self.client.set(
@@ -131,7 +138,7 @@ class RedisQueue:
 _store = None
 
 
-def init_store() -> None:
+async def init_store() -> None:
     global _store
 
     if redis_client.get_client() is None:
@@ -141,6 +148,8 @@ def init_store() -> None:
 
     logger.info("queue_store=redis")
     _store = RedisQueue()
+    # The list is the truth at startup; the admission counter follows it.
+    await _store.reconcile()
 
 
 def get_store():

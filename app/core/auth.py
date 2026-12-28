@@ -16,6 +16,7 @@ class TenantContext(BaseModel):
     tenant_id: str
     tier: str = "standard"    # pricing level: "standard" or "enterprise"
     role: str = "tenant"      # permission level: "tenant" or "admin"
+    budget_usd: float | None = None   # None means no limit for this period
 
 
 def hash_key(api_key: str) -> str:
@@ -64,7 +65,14 @@ def get_tenant(request: Request) -> TenantContext:
         info = load_tenants().get(hash_key(api_key))
         if info is None:
             raise UnauthorizedError("Invalid API key.")
-        tenant = TenantContext(tenant_id=info["tenant_id"], tier=info.get("tier", "standard"))
+        budget = info.get("budget_usd")
+        if budget is None:
+            budget = get_settings().tenant_default_budget_usd or None
+        tenant = TenantContext(
+            tenant_id=info["tenant_id"],
+            tier=info.get("tier", "standard"),
+            budget_usd=budget,
+        )
 
     request.state.tenant = tenant  
     return tenant

@@ -5,8 +5,10 @@ from app.core.config import get_settings
 from app.health import tracker
 from app.observability import metrics
 from app.routing import router as routing
+from app.storage import spend
 from app.core.exceptions import (
     AllProvidersFailedError,
+    BudgetExceededError,
     DeadlineExceededError,
     GatewayError,
     ProviderError,
@@ -92,6 +94,25 @@ def build_response(result, meta, attempts, start):
     )
 
 
+async def check_budget(meta):
+    """Refuse before anything is spent, not after."""
+    if not meta.budget_usd:
+        return
+
+    spent = await spend.get_store().get_spent(meta.tenant_id)
+    if spent < meta.budget_usd:
+        return
+
+    metrics.record_budget_refusal(meta.tenant_id)
+    logger.warning(
+        f"budget_exceeded request_id={meta.request_id} tenant={meta.tenant_id} "
+        f"spent_usd={spent:.4f} budget_usd={meta.budget_usd:.4f}"
+    )
+    raise BudgetExceededError(
+        f"Tenant {meta.tenant_id} has used its budget of {meta.budget_usd} USD for this period."
+    )
+
+
 async def handle_chat(request, meta):
     start = time.perf_counter()
     max_tokens = pick_max_tokens(request.max_tokens)
@@ -99,6 +120,8 @@ async def handle_chat(request, meta):
     # One absolute deadline for the whole request. Retries and fallback both
     # spend from it, so a slow provider cannot stretch the request.
     deadline_at = deadline_from(meta.deadline_ms)
+
+    await check_budget(meta)
 
     providers = choose_providers(meta)
     if not providers:
@@ -168,7 +191,9 @@ async def handle_chat(request, meta):
 
         await tracker.record_success(provider.name, result.latency_ms)
         metrics.record_attempt(provider.name, meta.request_class, "ok")
-        return build_response(result, meta, attempts, start)
+        response = build_response(result, meta, attempts, start)
+        await spend.get_store().add_spend(meta.tenant_id, response.gateway_metadata.cost_usd)
+        return response
 
     if attempts and all(attempt.endswith(":circuit_open") for attempt in attempts):
         # Every provider this class may use is out. That is a clear reason, and

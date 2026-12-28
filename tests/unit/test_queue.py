@@ -138,3 +138,26 @@ def test_another_tenant_cannot_collect_your_result(client):
     response = client.get(f"/v1/requests/{request_id}", headers={"Authorization": "Bearer not-a-real-key"})
 
     assert response.status_code == 401
+
+
+def test_concurrent_pushes_never_lose_a_job_or_exceed_the_limit(monkeypatch):
+    # The first version of this used a WATCH loop: twelve clients pushing at
+    # once exhausted its retries and callers were told the queue was full when
+    # it was only busy. This test is what that bug looked like.
+    from fakeredis.aioredis import FakeRedis
+
+    from app.queue.deferrable import RedisQueue
+
+    monkeypatch.setenv("QUEUE_MAX_DEPTH", "10")
+    get_settings.cache_clear()
+
+    store = RedisQueue(FakeRedis(decode_responses=True))
+
+    async def push_many():
+        jobs = [{"request_id": f"req-{index}", "tenant": "tenant-a"} for index in range(30)]
+        return await asyncio.gather(*[store.push(job) for job in jobs])
+
+    accepted = asyncio.run(push_many())
+
+    assert sum(1 for result in accepted if result) == 10
+    assert asyncio.run(store.depth()) == 10

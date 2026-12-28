@@ -20,9 +20,9 @@ from app.core.exceptions import GatewayError
 from app.core.logging import setup_logging
 from app.middleware.request_id import RequestIdMiddleware
 from app.providers.registry import check_providers_ready, get_enabled_providers
-from app.routers import chat, health
+from app.routers import chat, chaos, health
 from app.queue import deferrable, worker
-from app.storage import idempotency
+from app.storage import idempotency, spend
 from app.storage.health_store import close_store, init_store
 
 logger = logging.getLogger(__name__)
@@ -39,7 +39,8 @@ async def lifespan(app: FastAPI):
     # One pooled connection for the process, and one store for health state.
     await init_store()
     idempotency.init_store()
-    deferrable.init_store()
+    await deferrable.init_store()
+    spend.init_store()
 
     stop_worker = asyncio.Event()
     worker_task = None
@@ -60,6 +61,7 @@ async def lifespan(app: FastAPI):
         await worker_task
     deferrable.close_store()
     idempotency.close_store()
+    spend.close_store()
     await close_store()
     logger.info("gateway_stopping")
 
@@ -90,6 +92,8 @@ def create_app() -> FastAPI:
 
     app.include_router(chat.router)
     app.include_router(health.router)
+    if settings.enable_chaos:
+        app.include_router(chaos.router)
 
     # Prometheus scrapes this. It is the same series a chaos run is read from.
     app.mount("/metrics", make_asgi_app())

@@ -77,6 +77,12 @@ IDEMPOTENT_REPLAYS = Counter(
     "Requests answered from a stored idempotent response instead of a provider.",
 )
 
+BUDGET_REFUSALS = Counter(
+    "gateway_budget_refusals_total",
+    "Requests refused because the tenant had used its budget.",
+    ["tenant"],
+)
+
 STATE_VALUES = {"closed": 0, "half_open": 1, "open": 2}
 
 
@@ -126,3 +132,7 @@ def record_queue_dropped(reason: str) -> None:
 
 def record_idempotent_replay() -> None:
     IDEMPOTENT_REPLAYS.inc()
+
+
+def record_budget_refusal(tenant: str) -> None:
+    BUDGET_REFUSALS.labels(tenant=tenant).inc()

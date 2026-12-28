@@ -25,3 +25,6 @@ class RequestMetadata(BaseModel):
     # The caller may shorten it with X-Deadline-Ms; the gateway default applies
     # when the header is absent.
     deadline_ms: int = Field(default=15_000, ge=100, le=120_000)
+
+    # From the tenant, never from a header. None means no limit.
+    budget_usd: float | None = None

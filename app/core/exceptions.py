@@ -200,6 +200,13 @@ class QueueFullError(GatewayError):
     retryable = True
 
 
+class BudgetExceededError(GatewayError):
+    """The tenant has used its budget for this period. Nothing was spent here."""
+    http_status = 429
+    error_type = "budget_exceeded"
+    retryable = False
+
+
 class NotFoundError(GatewayError):
     http_status = 404
     error_type = "not_found"

@@ -146,6 +146,17 @@ class Settings(BaseSettings):
         description="Upper limit for max_tokens on every request (protects cost)",
     )
 
+    # ---------- Tenant budgets ----------
+    budget_period_seconds: int = Field(
+        default=86_400,
+        description="Length of the budget window. Fixed length from the epoch, "
+        "so every worker agrees where it starts.",
+    )
+    tenant_default_budget_usd: float = Field(
+        default=0.0,
+        description="Budget for a tenant that has none in tenants.json. 0 means no limit.",
+    )
+
     # ---------- Idempotency ----------
     idempotency_ttl_seconds: int = Field(
         default=86_400,
