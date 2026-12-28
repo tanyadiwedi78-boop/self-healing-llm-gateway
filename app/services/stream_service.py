@@ -243,7 +243,7 @@ async def stream_chat(request: ChatRequest, meta, reservation=None):
         # provider cannot leave the one behind it with nothing to stream in.
         candidates_left = len(providers) - position
 
-        if not await tracker.allowed(provider.name):
+        if not await tracker.allowed(provider):
             attempts.append(f"{provider.name}:circuit_open")
             metrics.record_attempt(provider.name, meta.request_class, "circuit_open")
             continue
@@ -272,7 +272,7 @@ async def stream_chat(request: ChatRequest, meta, reservation=None):
             metrics.record_attempt(provider.name, meta.request_class, "error")
             metrics.record_error(provider.name, error.error_type)
             if error.counts_against_provider:
-                await tracker.record_failure(provider.name, error.error_type)
+                await tracker.record_failure(provider, error.error_type)
 
             if len(partial) > emitted_before:
                 # Tokens already reached the caller, so this is a continuation,
@@ -284,7 +284,7 @@ async def stream_chat(request: ChatRequest, meta, reservation=None):
                 )
             continue
 
-        await tracker.record_success(provider.name, (time.perf_counter() - started) * 1000)
+        await tracker.record_success(provider, (time.perf_counter() - started) * 1000)
         metrics.record_attempt(provider.name, meta.request_class, "ok")
         if attempts:
             metrics.record_fallback(meta.request_class)
@@ -334,7 +334,7 @@ async def stream_tool_call(request: ChatRequest, meta, reservation=None):
     for position, provider in enumerate(providers):
         candidates_left = len(providers) - position
 
-        if not await tracker.allowed(provider.name):
+        if not await tracker.allowed(provider):
             attempts.append(f"{provider.name}:circuit_open")
             metrics.record_attempt(provider.name, meta.request_class, "circuit_open")
             continue
@@ -365,7 +365,7 @@ async def stream_tool_call(request: ChatRequest, meta, reservation=None):
             metrics.record_tool_call_restart(provider.name)
             restarts += 1
             if error.counts_against_provider:
-                await tracker.record_failure(provider.name, error.error_type)
+                await tracker.record_failure(provider, error.error_type)
             logger.warning(
                 f"tool_call_restarted provider={provider.name} error_type={error.error_type} "
                 f"discarded_fragments={len(fragments)} reason=mid_stream_break"
@@ -380,7 +380,7 @@ async def stream_tool_call(request: ChatRequest, meta, reservation=None):
             metrics.record_attempt(provider.name, meta.request_class, "error")
             metrics.record_tool_call_restart(provider.name)
             restarts += 1
-            await tracker.record_failure(provider.name, "empty_tool_call")
+            await tracker.record_failure(provider, "empty_tool_call")
             logger.warning(f"tool_call_restarted provider={provider.name} reason=no_tool_call")
             continue
 
@@ -392,11 +392,11 @@ async def stream_tool_call(request: ChatRequest, meta, reservation=None):
             metrics.record_attempt(provider.name, meta.request_class, "error")
             metrics.record_tool_call_restart(provider.name)
             restarts += 1
-            await tracker.record_failure(provider.name, "invalid_tool_json")
+            await tracker.record_failure(provider, "invalid_tool_json")
             logger.warning(f"tool_call_restarted provider={provider.name} reason={error}")
             continue
 
-        await tracker.record_success(provider.name, (time.perf_counter() - started) * 1000)
+        await tracker.record_success(provider, (time.perf_counter() - started) * 1000)
         metrics.record_attempt(provider.name, meta.request_class, "ok")
         if attempts:
             metrics.record_fallback(meta.request_class)

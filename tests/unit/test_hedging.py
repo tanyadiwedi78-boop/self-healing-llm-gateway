@@ -208,7 +208,7 @@ def test_a_hedge_with_one_callable_provider_falls_back_to_one_call(client):
 
     test_client, calls = client
     store = health_store.get_store()
-    asyncio.run(store.breaker_record("b", ok=False, trip_needed=True))
+    asyncio.run(store.breaker_record("b:mock/b", ok=False, trip_needed=True))
 
     response = test_client.post("/v1/chat/completions", json=BODY, headers=headers(**{"X-Hedge": "on"}))
     body = response.json()

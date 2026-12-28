@@ -142,7 +142,7 @@ def test_a_stream_records_the_failure_against_the_provider(client):
     mock.set_behavior("a", drop_after=1)
     client.post("/v1/chat/completions", json=STREAM_BODY, headers=headers())
 
-    snapshot = asyncio.run(tracker.snapshot("a"))
+    snapshot = asyncio.run(tracker.snapshot("a:mock/a"))
 
     assert snapshot.errors == 1
     assert snapshot.error_counts == {"connection_error": 1}
@@ -190,7 +190,7 @@ def test_an_open_breaker_is_skipped_before_the_stream_starts(client):
     import asyncio
 
     store = health_store.get_store()
-    asyncio.run(store.breaker_record("a", ok=False, trip_needed=True))
+    asyncio.run(store.breaker_record("a:mock/a", ok=False, trip_needed=True))
 
     response = client.post("/v1/chat/completions", json=STREAM_BODY, headers=headers())
     metadata = metadata_of(events(response.text))

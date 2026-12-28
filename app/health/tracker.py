@@ -10,51 +10,61 @@ import logging
 from app.core.config import get_settings
 from app.observability import metrics
 from app.health.window import Sample, build_snapshot, should_trip
-from app.storage.health_state import now_ms
+from app.storage.health_state import now_ms, provider_key
 from app.storage.health_store import get_store
 
 logger = logging.getLogger(__name__)
 
 
-async def allowed(provider: str) -> bool:
-    """Ask the breaker before spending a request on this provider."""
-    return await get_store().breaker_acquire(provider)
+def name_of(provider) -> str:
+    # Metrics and logs stay keyed by the provider name; state is keyed by name
+    # and model, so a burst on one model does not open the other's breaker.
+    return provider if isinstance(provider, str) else provider.name
 
 
-async def record_success(provider: str, latency_ms: float) -> None:
+async def allowed(provider) -> bool:
+    """Ask the breaker before spending a request on this provider or model."""
+    return await get_store().breaker_acquire(provider_key(provider))
+
+
+async def record_success(provider, latency_ms: float) -> None:
     store = get_store()
-    await store.record(provider, Sample(ts_ms=now_ms(), ok=True, latency_ms=latency_ms))
+    key = provider_key(provider)
+    name = name_of(provider)
+    await store.record(key, Sample(ts_ms=now_ms(), ok=True, latency_ms=latency_ms))
     # A success never opens a breaker, but while half open it counts as a probe.
-    view = await store.breaker_record(provider, ok=True, trip_needed=False)
-    metrics.set_breaker_state(provider, view.state)
-    logger.info(f"provider_health provider={provider} state={view.state} ok=True latency_ms={latency_ms:.0f}")
+    view = await store.breaker_record(key, ok=True, trip_needed=False)
+    metrics.set_breaker_state(name, view.state)
+    logger.info(f"provider_health provider={key} state={view.state} ok=True latency_ms={latency_ms:.0f}")
 
 
-async def record_failure(provider: str, error_type: str, latency_ms: float = 0.0) -> None:
+async def record_failure(provider, error_type: str, latency_ms: float = 0.0) -> None:
     settings = get_settings()
     store = get_store()
+    key = provider_key(provider)
+    name = name_of(provider)
 
     await store.record(
-        provider,
+        key,
         Sample(ts_ms=now_ms(), ok=False, latency_ms=latency_ms, error_type=error_type),
     )
 
-    snapshot = await store.snapshot(provider)
+    snapshot = await store.snapshot(key)
     trip, reason = should_trip(snapshot, settings)
-    was_open = (await store.breaker_state(provider)) == "open"
-    view = await store.breaker_record(provider, ok=False, trip_needed=trip)
-    metrics.set_breaker_state(provider, view.state)
+    was_open = (await store.breaker_state(key)) == "open"
+    view = await store.breaker_record(key, ok=False, trip_needed=trip)
+    metrics.set_breaker_state(name, view.state)
 
     if view.state == "open" and trip and not was_open:
-        metrics.record_breaker_open(provider)
+        metrics.record_breaker_open(name)
         logger.warning(
-            f"breaker_opened provider={provider} reason={reason} "
+            f"breaker_opened provider={key} reason={reason} "
             f"samples={snapshot.samples} error_rate={snapshot.error_rate:.2f} "
             f"p95_ms={snapshot.p95_ms:.0f} cooldown_ms={view.cooldown_ms}"
         )
     else:
         logger.info(
-            f"provider_health provider={provider} state={view.state} ok=False "
+            f"provider_health provider={key} state={view.state} ok=False "
             f"error_type={error_type} samples={snapshot.samples} "
             f"error_rate={snapshot.error_rate:.2f} reason={reason}"
         )

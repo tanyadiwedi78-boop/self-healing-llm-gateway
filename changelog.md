@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased] - 2026-10-15
 
+### Breaker and health keyed by provider and model (2026-12-28, branch `step15-model-breakers`)
+
+State was keyed by provider name alone, so one retired or rate limited model took every other model on that account out of service with it.
+
+- `provider_key()` in `app/storage/health_state.py` is `name:model`; the health window, the breaker hash and the half-open probe all use it. Metrics and log lines stay labelled by provider name so the dashboards do not churn.
+- Client-side failures were already excluded: `bad_request` and `content_filter` carry `counts_against_provider: false` and are raised before any health record. `tests/unit/test_model_breakers.py` now pins it: five 400s leave the breaker closed with zero samples, while five 5xx or five timeouts open it.
+- Migration: none needed. Old `gw:breaker:{provider}` and `gw:health:{provider}` keys are not read, so after an upgrade every breaker starts closed and the window empty, the same as a fresh Redis.
+
+Five tests in `tests/unit/test_model_breakers.py`. Suite 177 → 182.
+
+
 ### Atomic budget reservation (2026-12-28, branch `step14-budget-reservation`)
 
 Check-then-spend was a race: two workers could both read a total with room for one request and both charge after it.

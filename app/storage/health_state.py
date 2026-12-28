@@ -15,6 +15,20 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def provider_key(provider) -> str:
+    """The identity health and breaker state are kept under.
+
+    A provider name alone is too coarse: one model can be rate limited or
+    retired while another model on the same account is healthy, and a breaker
+    keyed by name would take the good model down with the bad one. So the key is
+    provider and model. A plain string is passed through, which keeps the store
+    usable from a test or a script without building a Provider.
+    """
+    if isinstance(provider, str):
+        return provider
+    return f"{provider.name}:{provider.model}"
+
+
 def health_key(provider: str) -> str:
     return f"gw:health:{provider}"
 

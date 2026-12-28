@@ -200,7 +200,7 @@ async def _run_providers(request, meta, deadline_at, max_tokens, providers, star
         candidates_left = len(providers) - position
 
         # Ask the breaker before spending anything on this provider.
-        if not await tracker.allowed(provider.name):
+        if not await tracker.allowed(provider):
             attempts.append(f"{provider.name}:circuit_open")
             metrics.record_attempt(provider.name, meta.request_class, "circuit_open")
             logger.warning(
@@ -222,7 +222,7 @@ async def _run_providers(request, meta, deadline_at, max_tokens, providers, star
         except DeadlineExceededError:
             # This provider used the whole budget and never answered. That is a
             # slow provider, so it counts against its health like any timeout.
-            await tracker.record_failure(provider.name, "deadline")
+            await tracker.record_failure(provider, "deadline")
             attempts.append(f"{provider.name}:deadline")
             metrics.record_attempt(provider.name, meta.request_class, "deadline")
             raise DeadlineExceededError(
@@ -244,7 +244,7 @@ async def _run_providers(request, meta, deadline_at, max_tokens, providers, star
 
             # A provider that cannot be billed is not unhealthy, it is unfunded.
             if error.counts_against_provider:
-                await tracker.record_failure(provider.name, error.error_type)
+                await tracker.record_failure(provider, error.error_type)
             continue
 
         except Exception:
@@ -256,7 +256,7 @@ async def _run_providers(request, meta, deadline_at, max_tokens, providers, star
             )
             continue
 
-        await tracker.record_success(provider.name, result.latency_ms)
+        await tracker.record_success(provider, result.latency_ms)
         metrics.record_attempt(provider.name, meta.request_class, "ok")
         response = build_response(result, meta, attempts, start)
         return response, response.gateway_metadata.cost_usd
@@ -284,7 +284,7 @@ async def handle_hedged(request, meta, deadline_at, max_tokens, providers, start
     candidates = []
 
     for provider in providers:
-        if not await tracker.allowed(provider.name):
+        if not await tracker.allowed(provider):
             attempts.append(f"{provider.name}:circuit_open")
             metrics.record_attempt(provider.name, meta.request_class, "circuit_open")
             continue
@@ -307,13 +307,15 @@ async def handle_hedged(request, meta, deadline_at, max_tokens, providers, start
         settings.hedge_delay_ms,
     )
 
+    by_name = {provider.name: provider for provider in candidates}
+
     for entry in losers:
         if entry["state"] == "failed":
             attempts.append(f"{entry['provider']}:{getattr(entry['exception'], 'error_type', 'unexpected_error')}")
             metrics.record_attempt(entry["provider"], meta.request_class, "error")
             error = entry["exception"]
             if isinstance(error, GatewayError) and error.counts_against_provider:
-                await tracker.record_failure(entry["provider"], error.error_type)
+                await tracker.record_failure(by_name[entry["provider"]], error.error_type)
         # A cancelled loser did not fail: it lost a race. It is reported in
         # hedge_losers, not in attempts, so fallback_used stays false for a
         # request that its first choice answered.
@@ -326,7 +328,7 @@ async def handle_hedged(request, meta, deadline_at, max_tokens, providers, start
             )
         raise AllProvidersFailedError("Every provider in the hedge failed.", attempts=attempts)
 
-    await tracker.record_success(winner.name, result.latency_ms)
+    await tracker.record_success(winner, result.latency_ms)
     metrics.record_attempt(winner.name, meta.request_class, "ok")
 
     response = build_response(result, meta, attempts, start)

@@ -147,8 +147,8 @@ def test_every_provider_in_the_class_being_open_is_a_clean_503(client):
     asyncio.run(tracker.record_failure("a", "server_error"))
     asyncio.run(tracker.record_failure("b", "server_error"))
     opened_at = now_ms()
-    health_store.get_store().breakers["a"] = read_view({"state": "open", "opened_at_ms": opened_at}, get_settings())
-    health_store.get_store().breakers["b"] = read_view({"state": "open", "opened_at_ms": opened_at}, get_settings())
+    health_store.get_store().breakers["a:mock/a"] = read_view({"state": "open", "opened_at_ms": opened_at}, get_settings())
+    health_store.get_store().breakers["b:mock/b"] = read_view({"state": "open", "opened_at_ms": opened_at}, get_settings())
 
     response = client.post("/v1/chat/completions", json=CHAT_BODY, headers=HEADERS)
 

@@ -105,9 +105,11 @@ def test_the_breaker_opens_moves_traffic_and_recovers(client):
 
 
 def tracker_state(client, provider):
+    # State is keyed by provider and model, so a bad model cannot take a good
+    # one on the same account down with it.
     import asyncio
 
-    return asyncio.run(tracker.state(provider))
+    return asyncio.run(tracker.state(f"{provider}:mock/{provider}"))
 
 
 def test_a_provider_that_is_down_does_not_fail_the_request(client):
