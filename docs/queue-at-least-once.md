@@ -48,6 +48,22 @@ That is cheap next to a duplicated provider call.
   touches it: past `QUEUE_MAX_DELIVERIES` it goes to `gw:queue:dead` with a
   reason and is acknowledged, so it cannot loop forever.
 
+## The wait between attempts
+
+A job that still cannot be served used to come back on the next poll, so the
+queue retried every `QUEUE_POLL_SECONDS` for as long as the outage lasted. It now
+waits its own backoff before the next attempt: the same jittered, doubling wait
+the provider retries use (`app/resilience/retry.py::backoff_seconds`), with the
+job's attempt count as the exponent and `RETRY_MAX_DELAY_SECONDS` as the cap.
+
+- The wait lives in `gw:queue:delayed`, a sorted set scored by the time the next
+  attempt is due. `pop()` moves due jobs back into the stream; removing the
+  member is the lock, so two consumers cannot release the same job.
+- The attempt count travels in the job, because a retry is a new stream entry
+  and the stream's own delivery count starts again at one.
+- The job's claim is released before the entry is acknowledged, so a crash
+  between the two leaves a job whose next attempt can claim it.
+
 Ordering is not preserved for a job that is retried: it is re-added at the tail.
 The old list queue put it at the front; a stream has no front. That is a
 deliberate trade for not losing it.

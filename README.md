@@ -10,7 +10,7 @@ Everything below is measured on this repo by running it, and each row names the 
 
 ## Chaos run
 
-Measured, not described. Every number below comes from one run of `scripts/chaos_run.py` against a real Redis, on 2026-12-28, at commit 4dae221 plus the queue fix above it. Two providers, both on the mock, named `gemini` and `openrouter` so the routing and fallback order are the production ones. Per phase: 120 requests at 12 concurrent, request deadline 3 s, retries 2, health window minimum 10 samples, error rate threshold 0.30, breaker cooldown 5 s, half open successes 2. Cost is the mock priced at the real providers' published rates.
+Measured, not described. Every number below comes from one run of `scripts/chaos_run.py` against a real Redis, on 2026-12-28, at commit `fa183a7`, the queue fix that run produced (the table itself was published in `4db22a7`). Two providers, both on the mock, named `gemini` and `openrouter` so the routing and fallback order are the production ones. Per phase: 120 requests at 12 concurrent, request deadline 3 s, retries 2, health window minimum 10 samples, error rate threshold 0.30, breaker cooldown 5 s, half open successes 2. Cost is the mock priced at the real providers' published rates.
 
 | Run | Providers | Injected failure | What the caller saw | Availability | p50 | p95 |
 |---|---|---|---|---|---|---|
@@ -29,7 +29,7 @@ What the run says, in order:
 - **Recovery is not instant, and the table shows it.** Run 5 starts the moment the fault is cleared, so its first requests still meet open breakers. 11 of 120 were refused before the cooldown expired and the probes closed the breaker: 4.29 s from reset to the first 200.
 - **After that it is back to baseline.** Run 6 is within a millisecond of run 1.
 
-The run found a real defect and it is fixed in the same branch: the queue's admission check used a `WATCH` loop, and under 12 concurrent pushers it exhausted its retries and told callers the queue was full when it was only busy. 10 of the 30 deferrable requests in the first version of this run were refused for that reason. Admission is now one atomic `INCR` with a counter reconciled against the list at startup, and `tests/unit/test_queue.py` fires 30 concurrent pushes at a limit of 10 and asserts exactly 10 get in.
+The run found a real defect and it is fixed in the same branch: the queue's admission check used a `WATCH` loop, and under 12 concurrent pushers it exhausted its retries and told callers the queue was full when it was only busy. 10 of the 30 deferrable requests in the first version of this run were refused for that reason. Admission is now one atomic `INCR` against a counter of admitted jobs, reconciled against the stream at startup, and `tests/unit/test_queue.py` fires 30 concurrent pushes at a limit of 10 at the store the app itself builds, and asserts exactly 10 get in. The same counter is what a finished job gives back: an acknowledged entry leaves the stream with its slot, so the queue can admit again after it has drained.
 
 Reproduce it:
 
@@ -115,7 +115,7 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions \
 
 ## Status
 
-Built and tested: request path, tenant auth, metadata, deadlines, retries with backoff and jitter, provider fallback, per class routing, Redis health window, circuit breaker with half open probes and stated recovery, idempotency keys, the deferrable queue on a Redis Stream with consumer groups, at-least-once delivery and a per-job key, per tenant budgets with atomic reservations, streaming with mid-stream continuation, tool calls with restart-on-break, streamed cost from the provider's own usage block, hedging with its cost measured, chaos injection, Prometheus metrics, per provider pricing, and a concurrent load test.
+Built and tested: request path, tenant auth, metadata, deadlines, retries with backoff and jitter, provider fallback, per class routing, Redis health window, circuit breaker with half open probes and stated recovery, idempotency keys, the deferrable queue on a Redis Stream with consumer groups, at-least-once delivery, a per-job key and a jittered retry wait, per tenant budgets with atomic reservations, streaming with mid-stream continuation, tool calls with restart-on-break, streamed cost from the provider's own usage block, hedging with its cost measured, chaos injection, Prometheus metrics, per provider pricing, and a concurrent load test.
 
 Next: the ninety second demo recording, and hedging after that.
 
@@ -258,7 +258,7 @@ python scripts/load_run.py
 - The chat endpoint does not declare a `response_model`. A deferrable request can answer `202` with a queue acknowledgement instead of a completion, so an accurate schema would be a union, and a tight schema that describes only the happy path would lie. Loose beats wrong for now.
 - The class list is the set a class may use. A newly enabled provider is invisible to every class until it is added to `REQUEST_CLASS_PREFERENCES`, which is deliberate: no silent fallthrough to a provider the class never chose.
 - A queued job is now at-least-once, not at-most-once: a worker that dies holding an entry leaves it pending and another consumer claims it after `QUEUE_CLAIM_IDLE_MS`. The per-job key is what stops a redelivery from billing a provider twice, and a job past `QUEUE_MAX_DELIVERIES` goes to `gw:queue:dead` instead of looping. A retried job is re-added at the tail, so a stream gives no ordering guarantee for retries.
-- A queued job is retried once per poll, not with its own backoff. The poll interval is the retry cadence.
+- A queued job waits its own jittered, doubling backoff between attempts, drawn from the same `backoff_seconds` the provider retries use and capped by `RETRY_MAX_DELAY_SECONDS`. A job that waits is held in `gw:queue:delayed` scored by its due time, so the wait survives a restart and two workers cannot release the same job. The wait is capped, so a long outage cannot park work past `QUEUE_MAX_AGE_SECONDS`; what happens then is the drop with a reason described above.
 - The concurrent load test runs on the in process store, so it needs no Redis server. A load run against a real Redis, with the pool checked for leaks, belongs with the chaos run.
 - The deadline is split across the providers still to be tried, so with several candidates left an attempt gets less than the provider's own timeout. A provider that would have answered in five seconds against a twelve second deadline gets six, not twelve, when one other candidate is behind it. That is the price of never handing the last provider an empty budget.
 - The model ids in `config.py` are unverified against the live providers. Prices come from the published pages recorded in `pricing.json`.
@@ -270,7 +270,6 @@ python scripts/load_run.py
 - A provider that does not report usage gets an estimate, labelled as one. The estimate is characters/4, which is wrong in the third decimal and can be wrong by more on a prompt full of JSON or tool schemas.
 - A tool-call stream is atomic by design: the caller gets nothing until the whole call has arrived, so the time to the first byte of a tool call is the whole call's latency. That is the price of never handing an application half a JSON object. A caller that wants token-by-token prose and tool calls in the same response is not served by this.
 - A tool-call restart re-runs the call on the next provider, so the work the first provider did is lost rather than resumed. For an agent that is the right trade: a resumed tool call is a corrupted one.
-- Hedged requests are described in `architecture.md` and not built. They are the next optimisation after the chaos endpoint, since hedging roughly doubles spend and needs the cost budget first.
 
 ## Metrics
 

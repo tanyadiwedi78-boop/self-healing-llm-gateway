@@ -21,7 +21,7 @@ Every command below assumes `KEY=<the key add_tenant printed>`.
 
 **What an application sees without a gateway:** the first 429 or 500 becomes a failed request in the product, and every later request pays the same failure again.
 
-**What the gateway does:** retries only errors marked retryable, with exponential backoff and full jitter, capped by `max_retries` and by the request deadline. If the provider keeps failing, the next provider answers and the response carries `fallback_used: true` and the failed attempts in `gateway_metadata.attempts`. The failures accumulate in the health window and eventually open the breaker.
+**What the gateway does:** retries only errors marked retryable, with exponential backoff and equal jitter (half fixed, half random), capped by `max_retries` and by the request deadline. If the provider keeps failing, the next provider answers and the response carries `fallback_used: true` and the failed attempts in `gateway_metadata.attempts`. The failures accumulate in the health window and eventually open the breaker.
 
 **Reproduce:** the mock provider's behaviour is set inside the app process, so start the app through a two line launcher:
 
@@ -255,7 +255,7 @@ Measured on this repo: interactive `503 all_providers_failed`, deferrable `202` 
 
 Two limits, both deliberate.
 
-- A full queue refuses with `503 queue_full` instead of growing until it becomes its own outage. The depth check and the write are one transaction, so two workers cannot both take the last slot.
+- A full queue refuses with `503 queue_full` instead of growing until it becomes its own outage. The depth decision is one atomic `INCR` against a counter of admitted jobs, so two callers cannot both take the last slot, and an acknowledged job gives its slot back.
 - Work older than `QUEUE_MAX_AGE_SECONDS` is dropped when it is picked up, recorded with the reason `too_old`, and answers `410` if the caller asks for it. Serving a nine hundred second old answer to a request nobody is waiting for is worse than saying it was dropped.
 
 **Proved by:** `tests/unit/test_queue.py::test_a_full_queue_refuses_instead_of_growing`, `::test_work_that_waited_too_long_is_dropped_with_a_reason`, `::test_another_tenant_cannot_collect_your_result`.
@@ -318,7 +318,7 @@ curl -X POST localhost:8000/chaos/inject -H "Authorization: Bearer $ADMIN" \
 curl -X POST localhost:8000/chaos/reset -H "Authorization: Bearer $ADMIN"
 ```
 
-**The run this repo publishes** uses it: `scripts/chaos_run.py` drives the phases (healthy, one provider broken, every provider broken, recovery) and prints the table in the README. That run found one real defect: the queue's admission check was a `WATCH` retry loop, and twelve concurrent pushers exhausted its retries and were told the queue was full when it was only busy. Admission is now one atomic `INCR`, reconciled against the list at startup, with a concurrency test that fires 30 pushes at a limit of 10.
+**The run this repo publishes** uses it: `scripts/chaos_run.py` drives the phases (healthy, one provider broken, every provider broken, recovery) and prints the table in the README. That run found one real defect: the queue's admission check was a `WATCH` retry loop, and twelve concurrent pushers exhausted its retries and were told the queue was full when it was only busy. Admission is now one atomic `INCR`, reconciled against the stream at startup, with a concurrency test that fires 30 pushes at a limit of 10 at the store the app builds.
 
 **Proved by:** `tests/unit/test_chaos.py`, `tests/unit/test_queue.py::test_concurrent_pushes_never_lose_a_job_or_exceed_the_limit`.
 
