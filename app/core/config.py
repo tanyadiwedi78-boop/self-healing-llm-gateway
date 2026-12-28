@@ -118,10 +118,6 @@ class Settings(BaseSettings):
     )
 
     # ---------- Circuit breaker ----------
-    circuit_failure_threshold: int = Field(
-        default=5,
-        description="Consecutive failures that move the breaker from closed to open",
-    )
     circuit_recovery_timeout_seconds: int = Field(
         default=30,
         description="Time spent in the open state before a half-open probe is allowed",
