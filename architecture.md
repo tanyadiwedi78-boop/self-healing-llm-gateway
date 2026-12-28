@@ -1,5 +1,26 @@
 > This is the original design document, kept as written. The README's Status section is the record of what is actually built and what each claim rests on. Where the plan below names Groq, the provider set is now Gemini, OpenRouter and OpenAI.
 
+## The models the gateway calls today
+
+Phase 1 below asks for three providers and never names their models. These are
+the ids in `app/core/config.py`, in fallback order:
+
+| Provider | Model id |
+|---|---|
+| Gemini | `gemini/gemini-3.1-flash-lite` |
+| OpenRouter | `openrouter/deepseek/deepseek-v4.1-flash` |
+| OpenAI | `openai/gpt-6.1-terra` |
+
+The third provider is there so failover has somewhere to go, and it is last in
+the chain because OpenAI has no credit on the account today: the gateway can
+name it and cannot bill it, so a payment or quota error from it is never
+retried. That leaves two providers that can actually answer, which is one
+provider of redundancy rather than the two this document asks for.
+
+The ids are what the configuration says. Whether each provider still serves
+that model is not verified against the live providers, which the README's
+known trade-offs say as well.
+
 ## Self-Healing LLM Gateway
 **Python · LiteLLM · FastAPI · Redis · Prometheus · Grafana**  
 *Estimated build time: 2 to 3 weeks part time*
