@@ -1,0 +1,76 @@
+# Self-Healing LLM Gateway
+
+One service every model call goes through. Applications call it in the OpenAI request shape, and it decides which provider answers, watches how each provider is behaving, moves traffic when one breaks, and records what each tenant spent. The reliability logic (fallback, retries, deadlines, health window, circuit breaker) is written here, not delegated to LiteLLM: LiteLLM only translates the call to each provider.
+
+Providers configured today, in fallback order: Gemini, OpenRouter, OpenAI. OpenAI is configured but unfunded, so it sits last and a payment error is never retried.
+
+## The request path
+
+```
+POST /v1/chat/completions
+  -> tenant from the API key        app/core/auth.py
+  -> feature, request class, deadline, request id    app/middleware/auth.py
+  -> for each provider in order:
+       breaker says open?          skip, count circuit_open        app/health/breaker.py
+       call with retries inside the deadline                      app/resilience/retry.py
+         retry only retryable errors, jittered backoff, bounded
+       record the outcome in the health window                    app/health/window.py
+       window over threshold? open the breaker
+  -> response with provider, latency, cost and every failed attempt
+```
+
+Health and breaker state live in Redis, shared by every worker and kept across restarts. When Redis is unreachable the gateway keeps serving with per process state and says so on `/health/ready`.
+
+## Failure scenarios
+
+Every row says what the gateway does today and which test proves it. A row that is not built says so.
+
+| Scenario | What the gateway does | Proved by |
+|---|---|---|
+| A provider fails fast | Retries only retryable errors with jittered backoff inside the request deadline, then falls back to the next provider. The failure goes into the health window. | `tests/unit/test_retry.py`, `tests/unit/test_chat_router.py::test_fallback_is_visible` |
+| A provider fails slowly | One absolute deadline per request, and each attempt gets only the time that is left. A provider that eats the budget answers `504 deadline_exceeded`, not a 20 second hang. | `tests/unit/test_retry.py::test_a_slow_provider_is_bounded_by_the_deadline`, `tests/unit/test_main.py::test_a_short_deadline_returns_504_with_the_attempts` |
+| A provider dies under load | Error rate over a rolling window opens that provider's breaker, and traffic moves to the next provider without failing the request. | `tests/unit/test_breaker_flow.py`, `tests/unit/test_health_store.py` |
+| The breaker opens | No traffic at all is spent on that provider; the request skips it and records `circuit_open` in the attempts list. | `tests/unit/test_breaker.py`, `tests/unit/test_breaker_flow.py` |
+| The breaker recovers | After a cooldown, a bounded number of real probes go through. It closes only after the configured number of successful probes in a row, and a failed probe reopens it with a longer cooldown. | `tests/unit/test_breaker.py::test_enough_successful_probes_close_the_breaker`, `tests/unit/test_breaker_flow.py` |
+| A second worker sees the same state | Breaker state and the health window live in Redis, and every transition is one transaction, so two workers cannot both take the single probe. | `tests/unit/test_health_store.py::test_two_workers_cannot_both_take_the_single_probe`, `::test_a_restarted_process_still_sees_an_open_breaker` |
+| An unfunded provider is in the chain | A 402 or quota error is classified as unfunded: never retried, never counted against the provider's health, and it skips to the next provider instead of ending the request. | `tests/unit/test_chat_router.py::test_an_unfunded_provider_is_skipped_and_the_chain_continues` |
+| A retry after a write | **Not built.** A retry today can repeat a side effect. The idempotency store is step 6 of the plan. | none yet |
+| A duplicate idempotency key | **Not built.** The key is read from the header and then ignored. | none yet |
+| A tenant over budget | **Not built.** Cost is calculated per response and returned, but never stored, aggregated or enforced. | none yet |
+| The queue is full | **Not built.** There is no queue; deferrable requests fail exactly like interactive ones. | none yet |
+| Many users at once | **Partly built.** The store is shared and transitions are atomic, but there is no concurrent load test yet. | none yet |
+
+## Chaos run table
+
+<!-- Filled in when the chaos endpoint exists (step 8). Do not fill this by hand from a demo. -->
+
+| Run | Providers | Injected failure | Result | Availability |
+|---|---|---|---|---|
+| | | | | |
+
+## Running it
+
+```
+pip install -r requirements.txt
+python scripts/add_tenant.py demo-a standard     # prints the key once, stores only the hash
+ENABLE_MOCK_PROVIDER=true uvicorn app.main:app
+```
+
+Then:
+
+```
+curl -X POST http://127.0.0.1:8000/v1/chat/completions \
+  -H "Authorization: Bearer <key from add_tenant>" \
+  -H "X-Feature: demo" \
+  -H "X-Deadline-Ms: 5000" \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"hello"}]}'
+```
+
+`ENABLE_MOCK_PROVIDER=true` answers from a mock provider that can be told to fail, so the failure paths can be shown without a provider account. `docs/failures.md` has one section per scenario with the command that reproduces it.
+
+## Status
+
+Built and tested: request path, tenant auth, metadata, deadlines, retries with backoff and jitter, provider fallback, Redis health window, circuit breaker with half open probes and stated recovery, per provider pricing.
+
+Next, in order: metrics, idempotency and the deferrable queue, per tenant budgets, the chaos endpoint and streaming fallback, then the demo recording.

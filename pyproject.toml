@@ -27,6 +27,7 @@ dependencies = [
 dev = [
     "pytest>=8.0",                # test runner
     "ruff>=0.4",                  # code checker and formatter
+    "fakeredis>=2.0",             # an in process Redis, so the tests need no server
 ]
 
 # Packages that belong to this project

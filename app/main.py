@@ -19,6 +19,7 @@ from app.core.logging import setup_logging
 from app.middleware.request_id import RequestIdMiddleware
 from app.providers.registry import check_providers_ready, get_enabled_providers
 from app.routers import chat, health
+from app.storage.health_store import close_store, init_store
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,9 @@ async def lifespan(app: FastAPI):
         f"gateway_starting name={settings.app_name} version={settings.app_version} "
         f"environment={settings.environment}"
     )
+    # One pooled connection for the process, and one store for health state.
+    await init_store()
+
     try:
         check_providers_ready()
     except RuntimeError as error:
@@ -39,6 +43,8 @@ async def lifespan(app: FastAPI):
         # than one that boots and reports the reason.
         logger.warning(f"gateway_starting_without_providers reason={error}")
     yield
+
+    await close_store()
     logger.info("gateway_stopping")
 
 

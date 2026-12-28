@@ -82,6 +82,11 @@ class Settings(BaseSettings):
         default="redis://localhost:6379/0",
         description="Redis for sliding windows, health metrics, and the queue",
     )
+    redis_max_connections: int = Field(
+        default=20,
+        description="One pool for the whole process. A connection per request "
+        "leaks sockets under load.",
+    )
 
     # ---------- Health tracking ----------
     health_window_seconds: int = Field(
@@ -113,6 +118,14 @@ class Settings(BaseSettings):
     circuit_half_open_max_calls: int = Field(
         default=1,
         description="Number of probe calls allowed while half-open",
+    )
+    circuit_half_open_successes: int = Field(
+        default=2,
+        description="Successful probes in a row before the breaker closes again",
+    )
+    circuit_max_cooldown_seconds: int = Field(
+        default=300,
+        description="Ceiling for the cooldown after repeated failed probes",
     )
 
     

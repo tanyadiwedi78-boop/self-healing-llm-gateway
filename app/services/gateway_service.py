@@ -2,6 +2,7 @@ import logging
 import time
 
 from app.core.config import get_settings
+from app.health import tracker
 from app.core.exceptions import (
     AllProvidersFailedError,
     DeadlineExceededError,
@@ -99,6 +100,15 @@ async def handle_chat(request, meta):
     attempts = []   # failed tries, like "openrouter:rate_limit"
 
     for provider in providers:
+        # Ask the breaker before spending anything on this provider.
+        if not await tracker.allowed(provider.name):
+            attempts.append(f"{provider.name}:circuit_open")
+            logger.warning(
+                f"provider_skipped request_id={meta.request_id} provider={provider.name} "
+                f"reason=circuit_open"
+            )
+            continue
+
         if remaining_seconds(deadline_at) <= MIN_USEFUL_SECONDS:
             attempts.append(f"{provider.name}:not_tried")
             raise DeadlineExceededError(
@@ -110,6 +120,9 @@ async def handle_chat(request, meta):
             result = await call_with_retries(provider, request, max_tokens, deadline_at)
 
         except DeadlineExceededError:
+            # This provider used the whole budget and never answered. That is a
+            # slow provider, so it counts against its health like any timeout.
+            await tracker.record_failure(provider.name, "deadline")
             attempts.append(f"{provider.name}:deadline")
             raise DeadlineExceededError(
                 "Deadline reached before a provider answered.",
@@ -125,6 +138,10 @@ async def handle_chat(request, meta):
                 f"provider_failed request_id={meta.request_id} tenant={meta.tenant_id} "
                 f"provider={provider.name} error_type={error.error_type} unfunded={is_unfunded(error)}"
             )
+
+            # A provider that cannot be billed is not unhealthy, it is unfunded.
+            if error.counts_against_provider:
+                await tracker.record_failure(provider.name, error.error_type)
             continue
 
         except Exception:
@@ -136,6 +153,7 @@ async def handle_chat(request, meta):
             )
             continue
 
+        await tracker.record_success(provider.name, result.latency_ms)
         return build_response(result, meta, attempts, start)
 
     raise AllProvidersFailedError("All providers failed.", attempts=attempts)
