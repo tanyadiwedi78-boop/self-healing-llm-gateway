@@ -34,3 +34,18 @@ def test_litellm_used_only_in_client():
     # Only litellm_client.py may appear in the list
     others = [f for f in offenders if Path(f).name != ALLOWED_FILE]
     assert others == [], f"These files must not import litellm: {others}"
+
+
+def test_every_package_directory_has_a_real_init_file():
+    # app/middleware/__init.py (no .py) is a file Python never imports: the
+    # directory is a namespace package, and a typo like that ships unnoticed.
+    missing = []
+    for directory in Path("app").rglob("*"):
+        if not directory.is_dir() or directory.name == "__pycache__":
+            continue
+        if not any(directory.glob("*.py")):
+            continue
+        if not (directory / "__init__.py").exists():
+            missing.append(str(directory))
+
+    assert missing == []
