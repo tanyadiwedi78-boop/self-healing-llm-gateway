@@ -23,6 +23,31 @@ POST /v1/chat/completions
 
 Health and breaker state live in Redis, shared by every worker and kept across restarts. When Redis is unreachable the gateway keeps serving with per process state and says so on `/health/ready`.
 
+## How the code is organised
+
+One package per question. If you cannot say which question a file answers, it is in the wrong place.
+
+```
+app/
+  main.py            the app object: routers, /metrics, stores, queue worker
+  core/              what every request shares: settings, error taxonomy, auth, logging
+  middleware/        per request metadata: feature, class, deadline, idempotency key, request id
+  schemas/           the request and response shapes
+  providers/         how a call reaches a provider: registry, LiteLLM client, mock, models
+  routing/           who should serve this request class, in what order
+  resilience/        how long we may keep trying: retries, jitter, the deadline
+  health/            is this provider well: the rolling window, the breaker, and the recorder
+  storage/           where state lives and how workers share it: Redis client, health, idempotency
+  queue/             what happens to work that can wait: the deferrable queue and its worker
+  observability/     what we measure: every series /metrics exposes
+  routers/           the HTTP surface: chat and health, plus marked placeholders
+  services/          the request loop itself, and cost from pricing.json
+docs/failures.md     one section per failure, with the command that reproduces it
+scripts/add_tenant.py  add a tenant, print its key once
+```
+
+The rules that keep it split: `providers/litellm_client.py` is the only file that imports LiteLLM (a test enforces it), `services/gateway_service.py` owns the order of decisions in a request, and nothing outside `storage/` knows whether state is in Redis or in memory.
+
 ## Failure scenarios
 
 Every row says what the gateway does today and which test proves it. A row that is not built says so.

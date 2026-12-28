@@ -1,0 +1,50 @@
+"""The names and encoding shared by both health stores.
+
+Small on purpose: a key, a sample written as one string, and the clock. Both
+stores must agree on all three, so they live here rather than in either one.
+"""
+
+import time
+
+from app.health.window import Sample
+
+MAX_TRANSACTION_ATTEMPTS = 5
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def health_key(provider: str) -> str:
+    return f"gw:health:{provider}"
+
+
+def breaker_key(provider: str) -> str:
+    return f"gw:breaker:{provider}"
+
+
+def providers_key() -> str:
+    # The set of providers we have ever recorded, so /health/ready does not
+    # have to scan the keyspace with KEYS.
+    return "gw:providers"
+
+
+def encode(sample: Sample) -> str:
+    # One sorted set member per sample: time:ok:latency:error_type
+    flag = 1 if sample.ok else 0
+    return f"{sample.ts_ms}:{flag}:{sample.latency_ms:.1f}:{sample.error_type}"
+
+
+def decode(member: str) -> Sample | None:
+    parts = member.split(":", 3)
+    if len(parts) != 4:
+        return None
+    try:
+        return Sample(
+            ts_ms=int(parts[0]),
+            ok=parts[1] == "1",
+            latency_ms=float(parts[2]),
+            error_type=parts[3],
+        )
+    except ValueError:
+        return None

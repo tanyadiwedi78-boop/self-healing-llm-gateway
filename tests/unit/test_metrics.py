@@ -12,6 +12,8 @@ from prometheus_client import REGISTRY
 from pydantic import SecretStr
 
 from app.core.auth import hash_key
+from app.health.breaker import read_view
+from app.storage.health_state import now_ms
 from app.core.config import get_settings
 from app.providers import mock
 from app.providers.models import Provider
@@ -144,9 +146,9 @@ def test_every_provider_in_the_class_being_open_is_a_clean_503(client):
     # Force both breakers open the way a real outage would.
     asyncio.run(tracker.record_failure("a", "server_error"))
     asyncio.run(tracker.record_failure("b", "server_error"))
-    opened_at = health_store.now_ms()
-    health_store.get_store().breakers["a"] = health_store.read_view({"state": "open", "opened_at_ms": opened_at}, get_settings())
-    health_store.get_store().breakers["b"] = health_store.read_view({"state": "open", "opened_at_ms": opened_at}, get_settings())
+    opened_at = now_ms()
+    health_store.get_store().breakers["a"] = read_view({"state": "open", "opened_at_ms": opened_at}, get_settings())
+    health_store.get_store().breakers["b"] = read_view({"state": "open", "opened_at_ms": opened_at}, get_settings())
 
     response = client.post("/v1/chat/completions", json=CHAT_BODY, headers=HEADERS)
 

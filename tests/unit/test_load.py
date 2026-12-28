@@ -65,9 +65,9 @@ def app(tmp_path, monkeypatch):
 
 
 def test_concurrent_requests_all_answer_and_the_counters_add_up(app, monkeypatch):
-    from app.storage.health_store import MemoryStore
+    from app.storage.memory_store import MemoryHealthStore
 
-    health_store._store = MemoryStore()
+    health_store._store = MemoryHealthStore()
 
     calls = {"a": 0, "b": 0}
     real_call = mock.call_mock

@@ -10,7 +10,8 @@ import logging
 from app.core.config import get_settings
 from app.observability import metrics
 from app.health.window import Sample, build_snapshot, should_trip
-from app.storage.health_store import get_store, now_ms
+from app.storage.health_state import now_ms
+from app.storage.health_store import get_store
 
 logger = logging.getLogger(__name__)
 

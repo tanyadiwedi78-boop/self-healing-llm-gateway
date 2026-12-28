@@ -11,7 +11,9 @@ from fakeredis.aioredis import FakeRedis
 
 from app.core.config import get_settings
 from app.health.window import Sample
-from app.storage.health_store import MemoryStore, RedisStore, breaker_key, now_ms
+from app.storage.health_state import breaker_key, now_ms
+from app.storage.memory_store import MemoryHealthStore
+from app.storage.redis_store import RedisHealthStore
 
 
 @pytest.fixture(autouse=True)
@@ -25,11 +27,11 @@ def fresh_settings(monkeypatch):
 
 
 def memory_store():
-    return MemoryStore()
+    return MemoryHealthStore()
 
 
 def redis_store():
-    return RedisStore(FakeRedis(decode_responses=True))
+    return RedisHealthStore(FakeRedis(decode_responses=True))
 
 
 @pytest.mark.parametrize("make_store", [memory_store, redis_store])
@@ -90,8 +92,8 @@ def test_the_breaker_opens_and_then_refuses_traffic(make_store):
 def test_a_second_worker_sees_the_same_open_breaker():
     # This is the property memory state cannot give, and the reason Redis is here.
     client = FakeRedis(decode_responses=True)
-    first = RedisStore(client)
-    second = RedisStore(client)
+    first = RedisHealthStore(client)
+    second = RedisHealthStore(client)
 
     asyncio.run(first.breaker_record("gemini", ok=False, trip_needed=True))
 
@@ -102,16 +104,16 @@ def test_a_second_worker_sees_the_same_open_breaker():
 def test_a_restarted_process_still_sees_an_open_breaker():
     client = FakeRedis(decode_responses=True)
 
-    asyncio.run(RedisStore(client).breaker_record("gemini", ok=False, trip_needed=True))
+    asyncio.run(RedisHealthStore(client).breaker_record("gemini", ok=False, trip_needed=True))
 
     # A new store on the same Redis is what a restarted worker looks like.
-    assert asyncio.run(RedisStore(client).breaker_state("gemini")) == "open"
+    assert asyncio.run(RedisHealthStore(client).breaker_state("gemini")) == "open"
 
 
 def test_two_workers_cannot_both_take_the_single_probe():
     client = FakeRedis(decode_responses=True)
-    first = RedisStore(client)
-    second = RedisStore(client)
+    first = RedisHealthStore(client)
+    second = RedisHealthStore(client)
 
     asyncio.run(first.breaker_record("gemini", ok=False, trip_needed=True))
     # Zero cooldown, so the probe is available immediately.
