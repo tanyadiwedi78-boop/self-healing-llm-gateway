@@ -57,6 +57,14 @@ def set_rule(
     return rules[provider]
 
 
+def drop_error(provider: str) -> Exception:
+    """The error a stream drop raises: the rule's own type, or a connection error."""
+    rule = rules.get(provider) or {}
+    error_name = rule.get("error") or "connection_error"
+    after = rule.get("drop_after")
+    return ERROR_TYPES[error_name](f"chaos stream dropped after {after} deltas", provider=provider)
+
+
 def rule_for(provider: str) -> dict | None:
     if not get_settings().enable_chaos:
         return None
@@ -103,6 +111,12 @@ async def apply(provider, timeout_seconds: float | None = None) -> None:
 
     error_name = rule.get("error")
     if error_name is None:
+        return
+
+    # A drop_after rule is not a failure before the first token: the stream runs
+    # normally and breaks after that many deltas. Raising here would fail the
+    # stream at token zero, which makes the continuation path unreachable.
+    if rule.get("drop_after") is not None:
         return
 
     fail_rate = rule.get("fail_rate", 1.0)

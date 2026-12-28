@@ -131,7 +131,12 @@ async def handle_chat(request, meta):
 
     attempts = []   # failed tries, like "openrouter:rate_limit"
 
-    for provider in providers:
+    for position, provider in enumerate(providers):
+        # How many providers are still candidates, this one included. Each gets
+        # a share of what is left of the deadline, so the last one is never
+        # handed an empty budget by a slow one in front of it.
+        candidates_left = len(providers) - position
+
         # Ask the breaker before spending anything on this provider.
         if not await tracker.allowed(provider.name):
             attempts.append(f"{provider.name}:circuit_open")
@@ -150,7 +155,7 @@ async def handle_chat(request, meta):
             )
 
         try:
-            result = await call_with_retries(provider, request, max_tokens, deadline_at)
+            result = await call_with_retries(provider, request, max_tokens, deadline_at, candidates_left)
 
         except DeadlineExceededError:
             # This provider used the whole budget and never answered. That is a

@@ -32,6 +32,4 @@ async def stream(provider, request, max_tokens, timeout_seconds=None):
         if drop_after is not None and sent >= drop_after:
             # The injected drop happens after the caller has the tokens, which
             # is what makes it a mid-stream failure rather than a plain error.
-            from app.core import exceptions as errors
-
-            raise errors.ProviderConnectionError("chaos stream dropped", provider=provider.name)
+            raise chaos.drop_error(provider.name)

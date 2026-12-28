@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 # Below this, another attempt cannot finish, so it is not worth starting.
 MIN_USEFUL_SECONDS = 0.1
 
+# No single attempt is given less than this, even when its share of what is left
+# is smaller, or a fast provider behind a slow one would be handed a deadline too
+# small to answer with.
+MIN_ATTEMPT_SECONDS = 0.5
+
 
 def deadline_from(deadline_ms: int) -> float:
     # An absolute monotonic deadline: sleeping and retrying cannot extend it.
@@ -47,12 +52,20 @@ def is_retryable(error: Exception, attempt: int, max_retries: int) -> bool:
     return attempt < max_retries
 
 
-def attempt_timeout(provider, deadline_at: float) -> float:
-    # The provider's own timeout, cut down to whatever is left of the request.
-    return min(provider.timeout_seconds, remaining_seconds(deadline_at))
+def attempt_timeout(provider, deadline_at: float, candidates_left: int = 1) -> float:
+    """One attempt's time: the provider's own timeout, cut to its share of the rest.
+
+    The share is what stops a slow provider from eating the budget the provider
+    behind it needs. With two candidates left each gets half of what remains, so
+    a provider that hangs cannot turn a request that a fast provider could have
+    answered into a deadline failure.
+    """
+    remaining = remaining_seconds(deadline_at)
+    share = max(remaining / max(1, candidates_left), MIN_ATTEMPT_SECONDS)
+    return min(provider.timeout_seconds, remaining, share)
 
 
-async def call_with_retries(provider, request, max_tokens: int, deadline_at: float):
+async def call_with_retries(provider, request, max_tokens: int, deadline_at: float, candidates_left: int = 1):
     """Call one provider, retrying only retryable errors, never past the deadline."""
     settings = get_settings()
     attempt = 0
@@ -65,7 +78,7 @@ async def call_with_retries(provider, request, max_tokens: int, deadline_at: flo
             )
 
         try:
-            return await call(provider, request, max_tokens, attempt_timeout(provider, deadline_at))
+            return await call(provider, request, max_tokens, attempt_timeout(provider, deadline_at, candidates_left))
 
         except GatewayError as error:
             # If the attempt used the rest of the budget, this is a deadline

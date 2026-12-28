@@ -30,7 +30,7 @@ from app.providers.models import CONTINUE_PROMPT
 from app.services import gateway_service
 from app.schemas.requests import ChatRequest
 from app.services.cost_service import calculate_cost
-from app.resilience.retry import MIN_USEFUL_SECONDS, deadline_from, remaining_seconds
+from app.resilience.retry import MIN_USEFUL_SECONDS, attempt_timeout, deadline_from, remaining_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +102,11 @@ async def stream_chat(request: ChatRequest, meta):
     partial = ""
     last_error = None
 
-    for provider in providers:
+    for position, provider in enumerate(providers):
+        # The same share of the deadline the buffered path gives, so a slow
+        # provider cannot leave the one behind it with nothing to stream in.
+        candidates_left = len(providers) - position
+
         if not await tracker.allowed(provider.name):
             attempts.append(f"{provider.name}:circuit_open")
             metrics.record_attempt(provider.name, meta.request_class, "circuit_open")
@@ -113,7 +117,7 @@ async def stream_chat(request: ChatRequest, meta):
             break
 
         body = continuation_request(request, partial)
-        timeout = min(provider.timeout_seconds, remaining_seconds(deadline_at))
+        timeout = attempt_timeout(provider, deadline_at, candidates_left)
         emitted_before = len(partial)
 
         try:
