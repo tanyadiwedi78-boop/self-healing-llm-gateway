@@ -73,6 +73,8 @@ def test_good_request(monkeypatch):
     assert data["choices"][0]["message"]["content"] == "mock answer from a"
     assert data["gateway_metadata"]["provider"] == "a"
     assert response.headers["X-Gateway-Provider"] == "a"
+    # There is no cache, so no answer may claim to have come from one.
+    assert "cached" not in data["gateway_metadata"]
 
 
 def test_fallback_is_visible(monkeypatch):

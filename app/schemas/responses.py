@@ -29,7 +29,6 @@ class GatewayMetadata(BaseModel):
     cost_usd: float = 0.0          
     fallback_used: bool = False    
     attempts: list[str] = Field(default_factory=list)   # failed tries, e.g. ["openrouter:rate_limit"]
-    cached: bool = False          
     # Hedging: who else was asked, and what the losing call cost.
     hedged: bool = False
     hedge_losers: list[str] = Field(default_factory=list)   # e.g. ["openrouter:cancelled"]
