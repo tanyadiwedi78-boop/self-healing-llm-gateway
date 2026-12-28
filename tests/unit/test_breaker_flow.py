@@ -42,6 +42,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("CIRCUIT_RECOVERY_TIMEOUT_SECONDS", "1")
     monkeypatch.setenv("CIRCUIT_HALF_OPEN_MAX_CALLS", "1")
     monkeypatch.setenv("CIRCUIT_HALF_OPEN_SUCCESSES", "2")
+    monkeypatch.setenv("REQUEST_CLASS_PREFERENCES", '{"interactive": ["a", "b"], "deferrable": ["a", "b"]}')
     get_settings.cache_clear()
     health_store._store = None
 

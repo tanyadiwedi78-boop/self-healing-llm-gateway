@@ -144,9 +144,11 @@ def test_no_retry_when_the_wait_would_pass_the_deadline(monkeypatch):
         calls.append(1)
         raise RateLimitError("slow down", provider=provider.name)
 
-    monkeypatch.setenv("RETRY_BASE_DELAY_SECONDS", "5")
-    monkeypatch.setenv("RETRY_MAX_DELAY_SECONDS", "5")
-    get_settings.cache_clear()
+    def five_second_wait(attempt, base_seconds, cap_seconds):
+        # Fixed, so the test is about the rule and not about the dice.
+        return 5.0
+
+    monkeypatch.setattr(retry, "backoff_seconds", five_second_wait)
     monkeypatch.setattr(retry, "call", fail_fast)
     started = time.perf_counter()
 

@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from prometheus_client import make_asgi_app
 
 from app.core.config import get_settings
 from app.core.exceptions import GatewayError
@@ -74,6 +75,9 @@ def create_app() -> FastAPI:
 
     app.include_router(chat.router)
     app.include_router(health.router)
+
+    # Prometheus scrapes this. It is the same series a chaos run is read from.
+    app.mount("/metrics", make_asgi_app())
 
     @app.get("/", tags=["health"])
     async def root():

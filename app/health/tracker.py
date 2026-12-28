@@ -8,6 +8,7 @@ Nothing else in the codebase needs to know how either is stored.
 import logging
 
 from app.core.config import get_settings
+from app.observability import metrics
 from app.health.window import Sample, build_snapshot, should_trip
 from app.storage.health_store import get_store, now_ms
 
@@ -24,6 +25,7 @@ async def record_success(provider: str, latency_ms: float) -> None:
     await store.record(provider, Sample(ts_ms=now_ms(), ok=True, latency_ms=latency_ms))
     # A success never opens a breaker, but while half open it counts as a probe.
     view = await store.breaker_record(provider, ok=True, trip_needed=False)
+    metrics.set_breaker_state(provider, view.state)
     logger.info(f"provider_health provider={provider} state={view.state} ok=True latency_ms={latency_ms:.0f}")
 
 
@@ -38,9 +40,12 @@ async def record_failure(provider: str, error_type: str, latency_ms: float = 0.0
 
     snapshot = await store.snapshot(provider)
     trip, reason = should_trip(snapshot, settings)
+    was_open = (await store.breaker_state(provider)) == "open"
     view = await store.breaker_record(provider, ok=False, trip_needed=trip)
+    metrics.set_breaker_state(provider, view.state)
 
-    if view.state == "open" and trip:
+    if view.state == "open" and trip and not was_open:
+        metrics.record_breaker_open(provider)
         logger.warning(
             f"breaker_opened provider={provider} reason={reason} "
             f"samples={snapshot.samples} error_rate={snapshot.error_rate:.2f} "

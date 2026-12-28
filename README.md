@@ -10,13 +10,15 @@ Providers configured today, in fallback order: Gemini, OpenRouter, OpenAI. OpenA
 POST /v1/chat/completions
   -> tenant from the API key        app/core/auth.py
   -> feature, request class, deadline, request id    app/middleware/auth.py
-  -> for each provider in order:
+  -> the request class picks the order           app/routing/router.py
+  -> for each provider in that order:
        breaker says open?          skip, count circuit_open        app/health/breaker.py
        call with retries inside the deadline                      app/resilience/retry.py
          retry only retryable errors, jittered backoff, bounded
        record the outcome in the health window                    app/health/window.py
        window over threshold? open the breaker
   -> response with provider, latency, cost and every failed attempt
+  -> every step counted in /metrics            app/observability/metrics.py
 ```
 
 Health and breaker state live in Redis, shared by every worker and kept across restarts. When Redis is unreachable the gateway keeps serving with per process state and says so on `/health/ready`.
@@ -32,13 +34,15 @@ Every row says what the gateway does today and which test proves it. A row that 
 | A provider dies under load | Error rate over a rolling window opens that provider's breaker, and traffic moves to the next provider without failing the request. | `tests/unit/test_breaker_flow.py`, `tests/unit/test_health_store.py` |
 | The breaker opens | No traffic at all is spent on that provider; the request skips it and records `circuit_open` in the attempts list. | `tests/unit/test_breaker.py`, `tests/unit/test_breaker_flow.py` |
 | The breaker recovers | After a cooldown, a bounded number of real probes go through. It closes only after the configured number of successful probes in a row, and a failed probe reopens it with a longer cooldown. | `tests/unit/test_breaker.py::test_enough_successful_probes_close_the_breaker`, `tests/unit/test_breaker_flow.py` |
+| A cheap class and a latency sensitive class | Each request class carries its own ordered provider list, so interactive traffic goes to the fast provider first and deferrable traffic to the cheap one first. A provider that is not in the class list is not a fallback for that class. | `tests/unit/test_router.py`, `tests/unit/test_metrics.py::test_the_class_decides_the_order` |
+| Every provider in the class is open | A clean `503` that says all breakers are open, with every skipped provider named in the attempts list. The request does not fall through to a provider the class did not choose. | `tests/unit/test_metrics.py::test_every_provider_in_the_class_being_open_is_a_clean_503` |
 | A second worker sees the same state | Breaker state and the health window live in Redis, and every transition is one transaction, so two workers cannot both take the single probe. | `tests/unit/test_health_store.py::test_two_workers_cannot_both_take_the_single_probe`, `::test_a_restarted_process_still_sees_an_open_breaker` |
 | An unfunded provider is in the chain | A 402 or quota error is classified as unfunded: never retried, never counted against the provider's health, and it skips to the next provider instead of ending the request. | `tests/unit/test_chat_router.py::test_an_unfunded_provider_is_skipped_and_the_chain_continues` |
 | A retry after a write | **Not built.** A retry today can repeat a side effect. The idempotency store is step 6 of the plan. | none yet |
 | A duplicate idempotency key | **Not built.** The key is read from the header and then ignored. | none yet |
 | A tenant over budget | **Not built.** Cost is calculated per response and returned, but never stored, aggregated or enforced. | none yet |
 | The queue is full | **Not built.** There is no queue; deferrable requests fail exactly like interactive ones. | none yet |
-| Many users at once | **Partly built.** The store is shared and transitions are atomic, but there is no concurrent load test yet. | none yet |
+| Many users at once | 150 requests in flight together, one provider failing every one: every request answers, every counter adds up exactly, and no request is lost or double counted. | `tests/unit/test_load.py` |
 
 ## Chaos run table
 
@@ -71,6 +75,10 @@ curl -X POST http://127.0.0.1:8000/v1/chat/completions \
 
 ## Status
 
-Built and tested: request path, tenant auth, metadata, deadlines, retries with backoff and jitter, provider fallback, Redis health window, circuit breaker with half open probes and stated recovery, per provider pricing.
+Built and tested: request path, tenant auth, metadata, deadlines, retries with backoff and jitter, provider fallback, per class routing, Redis health window, circuit breaker with half open probes and stated recovery, Prometheus metrics, per provider pricing, and a concurrent load test.
 
-Next, in order: metrics, idempotency and the deferrable queue, per tenant budgets, the chaos endpoint and streaming fallback, then the demo recording.
+Next, in order: idempotency and the deferrable queue, per tenant budgets, the chaos endpoint and streaming fallback, then the demo recording.
+
+## Metrics
+
+`GET /metrics` exposes, per provider and per request class: request attempts by outcome, errors by type, fallbacks, breaker opens, breaker state as a gauge, request latency as a histogram (p50 and p95 through `histogram_quantile`), and cost by tenant and feature. That is the set a chaos run is read from, so the before and after table is measured rather than described.

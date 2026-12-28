@@ -3,6 +3,8 @@ import time
 
 from app.core.config import get_settings
 from app.health import tracker
+from app.observability import metrics
+from app.routing import router as routing
 from app.core.exceptions import (
     AllProvidersFailedError,
     DeadlineExceededError,
@@ -31,9 +33,9 @@ def pick_max_tokens(requested):
 
 
 def choose_providers(meta):
-    # Phase 3: the router replaces this. Today the configured order is the
-    # fallback order, which is why the unfunded provider sits last.
-    return get_enabled_providers()
+    # The class decides the order. The breaker decides who is actually callable,
+    # and it is asked later, once per provider.
+    return routing.order(get_enabled_providers(), meta.request_class, get_settings())
 
 
 def is_unfunded(error):
@@ -58,6 +60,11 @@ def build_response(result, meta, attempts, start):
         f"feature={meta.feature} provider={result.provider} cost_usd={cost} "
         f"fallback_used={len(attempts) > 0} deadline_ms={meta.deadline_ms}"
     )
+
+    metrics.record_cost(meta.tenant_id, meta.feature, cost)
+    metrics.observe_latency(result.provider, meta.request_class, elapsed_ms)
+    if attempts:
+        metrics.record_fallback(meta.request_class)
 
     return ChatCompletionResponse(
         id=f"chatcmpl-{meta.request_id}",
@@ -95,7 +102,9 @@ async def handle_chat(request, meta):
 
     providers = choose_providers(meta)
     if not providers:
-        raise AllProvidersFailedError("No provider is enabled.")
+        raise AllProvidersFailedError(
+            f"No provider is enabled for the '{meta.request_class}' request class."
+        )
 
     attempts = []   # failed tries, like "openrouter:rate_limit"
 
@@ -103,6 +112,7 @@ async def handle_chat(request, meta):
         # Ask the breaker before spending anything on this provider.
         if not await tracker.allowed(provider.name):
             attempts.append(f"{provider.name}:circuit_open")
+            metrics.record_attempt(provider.name, meta.request_class, "circuit_open")
             logger.warning(
                 f"provider_skipped request_id={meta.request_id} provider={provider.name} "
                 f"reason=circuit_open"
@@ -124,6 +134,7 @@ async def handle_chat(request, meta):
             # slow provider, so it counts against its health like any timeout.
             await tracker.record_failure(provider.name, "deadline")
             attempts.append(f"{provider.name}:deadline")
+            metrics.record_attempt(provider.name, meta.request_class, "deadline")
             raise DeadlineExceededError(
                 "Deadline reached before a provider answered.",
                 attempts=attempts,
@@ -134,6 +145,8 @@ async def handle_chat(request, meta):
                 raise
 
             attempts.append(f"{provider.name}:{error.error_type}")
+            metrics.record_attempt(provider.name, meta.request_class, "error")
+            metrics.record_error(provider.name, error.error_type)
             logger.warning(
                 f"provider_failed request_id={meta.request_id} tenant={meta.tenant_id} "
                 f"provider={provider.name} error_type={error.error_type} unfunded={is_unfunded(error)}"
@@ -154,6 +167,15 @@ async def handle_chat(request, meta):
             continue
 
         await tracker.record_success(provider.name, result.latency_ms)
+        metrics.record_attempt(provider.name, meta.request_class, "ok")
         return build_response(result, meta, attempts, start)
+
+    if attempts and all(attempt.endswith(":circuit_open") for attempt in attempts):
+        # Every provider this class may use is out. That is a clear reason, and
+        # it must not turn into a fallthrough to a provider the class did not pick.
+        raise AllProvidersFailedError(
+            "Every provider for this request class is unavailable: all breakers are open.",
+            attempts=attempts,
+        )
 
     raise AllProvidersFailedError("All providers failed.", attempts=attempts)

@@ -37,6 +37,17 @@ class Settings(BaseSettings):
     # The order is the fallback order. Cheap and free tier first, unfunded last.
     provider_names: list[str] = ["gemini", "openrouter", "openai"]
 
+    # Each request class carries its own ordered preference list. Interactive
+    # traffic wants the fastest provider first; deferrable traffic can wait, so
+    # it goes to the cheapest one first.
+    request_class_preferences: dict[str, list[str]] = Field(
+        default={
+            "interactive": ["gemini", "openrouter", "openai"],
+            "deferrable": ["openrouter", "gemini", "openai"],
+        },
+        description="Provider preference order per request class",
+    )
+
     enable_mock_provider: bool = False
 
     #----------- logging ----------------------------

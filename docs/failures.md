@@ -193,4 +193,54 @@ next request                       -> state closed
 
 ## 12. Many users at once
 
-**Partly built.** The shared state and the atomic transitions are in place, and each one is tested on its own. What is missing is the test that puts them under concurrent load: hundreds of simultaneous requests, counters that must add up exactly, and no connection leak from the Redis pool. That belongs with the metrics step, where the counters can be read from `/metrics` instead of inferred.
+**Built and tested.** 150 requests in flight at the same time, with one provider failing every one of them. Every request answers from the healthy provider, each provider receives exactly 150 calls, and the request, error and latency counters each move by exactly 150. Nothing is lost, nothing is counted twice.
+
+**Proved by:** `tests/unit/test_load.py`.
+
+What is still missing at this scale is a real Redis under the same load: the test runs on the in process store so it needs no server. That belongs with the chaos run, where a real Redis is in the loop and the pool can be checked for leaks.
+
+---
+
+## 13. A cheap class and a latency sensitive class
+
+**What an application sees without a gateway:** every caller shares one fallback order, so a nightly batch job and a user waiting on a reply are routed the same way. One of them is always paying the wrong cost.
+
+**What the gateway does:** the request class comes from `X-Request-Class` and each class has its own ordered list. Shipped defaults: `interactive` starts with Gemini (fastest), `deferrable` starts with OpenRouter (cheapest). The list is the set: a provider that is enabled but not listed for the class is not a fallback for it, and the gateway logs that it was skipped for that class.
+
+**Reproduce:** send the same body twice, once per class, and compare `gateway_metadata.provider`:
+
+```
+curl -X POST http://127.0.0.1:8000/v1/chat/completions -H "Authorization: Bearer $KEY" \
+  -H "X-Feature: routing" -H "X-Request-Class: interactive" \
+  -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"hi"}]}'
+
+curl -X POST http://127.0.0.1:8000/v1/chat/completions -H "Authorization: Bearer $KEY" \
+  -H "X-Feature: routing" -H "X-Request-Class: deferrable" \
+  -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"hi"}]}'
+```
+
+**Proved by:** `tests/unit/test_router.py`, `tests/unit/test_metrics.py::test_the_class_decides_the_order`.
+
+---
+
+## 14. Every provider in the class is open
+
+**What an application sees:** a `503` whose message says every provider for this request class is unavailable because all breakers are open, and whose attempts list names each skipped provider with `circuit_open`. It is a clean, readable failure, and it is the same answer for every caller in that class until a breaker heals.
+
+**What the gateway does not do:** fall through to a provider the class never chose. Routing narrows the set; the breaker can only remove from it, never add.
+
+**Proved by:** `tests/unit/test_metrics.py::test_every_provider_in_the_class_being_open_is_a_clean_503`.
+
+---
+
+## 15. What the metrics show
+
+`GET /metrics` carries one series per fact a chaos run needs: `gateway_requests_total{provider, request_class, status}`, `gateway_errors_total{provider, error_type}`, `gateway_fallbacks_total{request_class}`, `gateway_breaker_opens_total{provider}`, `gateway_breaker_state{provider}` (0 closed, 1 half open, 2 open), `gateway_latency_ms{provider, request_class}` as a histogram, and `gateway_cost_usd_total{tenant, feature}`.
+
+p50 and p95 come from the histogram:
+
+```
+histogram_quantile(0.95, sum by (le, provider) (rate(gateway_latency_ms_bucket[1m])))
+```
+
+**Proved by:** `tests/unit/test_metrics.py`, `tests/unit/test_load.py`.

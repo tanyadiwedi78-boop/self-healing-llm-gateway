@@ -1,0 +1,82 @@
+"""What the gateway measures about itself.
+
+Every series here exists to answer one question a chaos run asks: what changed
+when a provider broke, and what did the gateway do about it. The labels are
+bounded on purpose (provider, request class, error type, tenant, feature), since
+an unbounded label turns a metric into a memory leak.
+"""
+
+from prometheus_client import Counter, Gauge, Histogram
+
+REQUESTS = Counter(
+    "gateway_requests_total",
+    "Provider attempts by outcome.",
+    ["provider", "request_class", "status"],
+)
+
+ERRORS = Counter(
+    "gateway_errors_total",
+    "Provider failures by error type.",
+    ["provider", "error_type"],
+)
+
+FALLBACKS = Counter(
+    "gateway_fallbacks_total",
+    "Requests answered by something other than the first choice.",
+    ["request_class"],
+)
+
+BREAKER_OPENS = Counter(
+    "gateway_breaker_opens_total",
+    "Times a provider's breaker moved from closed to open.",
+    ["provider"],
+)
+
+COST = Counter(
+    "gateway_cost_usd_total",
+    "Cost of answered requests, in USD.",
+    ["tenant", "feature"],
+)
+
+LATENCY = Histogram(
+    "gateway_latency_ms",
+    "End to end request latency in milliseconds.",
+    ["provider", "request_class"],
+    buckets=(5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10_000, 30_000),
+)
+
+BREAKER_STATE = Gauge(
+    "gateway_breaker_state",
+    "Breaker state: 0 closed, 1 half open, 2 open.",
+    ["provider"],
+)
+
+STATE_VALUES = {"closed": 0, "half_open": 1, "open": 2}
+
+
+def record_attempt(provider: str, request_class: str, status: str) -> None:
+    REQUESTS.labels(provider=provider, request_class=request_class, status=status).inc()
+
+
+def record_error(provider: str, error_type: str) -> None:
+    ERRORS.labels(provider=provider, error_type=error_type).inc()
+
+
+def record_fallback(request_class: str) -> None:
+    FALLBACKS.labels(request_class=request_class).inc()
+
+
+def record_breaker_open(provider: str) -> None:
+    BREAKER_OPENS.labels(provider=provider).inc()
+
+
+def record_cost(tenant: str, feature: str, cost_usd: float) -> None:
+    COST.labels(tenant=tenant, feature=feature).inc(cost_usd)
+
+
+def observe_latency(provider: str, request_class: str, latency_ms: float) -> None:
+    LATENCY.labels(provider=provider, request_class=request_class).observe(latency_ms)
+
+
+def set_breaker_state(provider: str, state: str) -> None:
+    BREAKER_STATE.labels(provider=provider).set(STATE_VALUES.get(state, 0))

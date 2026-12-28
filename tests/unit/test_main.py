@@ -33,6 +33,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "")
     monkeypatch.setenv("OPENAI_API_KEY", "")
     monkeypatch.setenv("MAX_RETRIES", "0")
+    monkeypatch.setenv("REQUEST_CLASS_PREFERENCES", '{"interactive": ["mock"], "deferrable": ["mock"]}')
     get_settings.cache_clear()
     registry.get_providers.cache_clear()
 

@@ -54,6 +54,8 @@ def no_retries(monkeypatch):
     # These tests are about fallback order, not about retries. Retries have
     # their own test file, so keep every provider to one attempt here.
     monkeypatch.setenv("MAX_RETRIES", "0")
+    # The class list is the set a class may use, so name these providers in it.
+    monkeypatch.setenv("REQUEST_CLASS_PREFERENCES", '{"interactive": ["a", "b"], "deferrable": ["a", "b"]}')
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
@@ -126,6 +128,8 @@ def test_streaming_is_refused():
 def test_an_unfunded_provider_is_skipped_and_the_chain_continues(monkeypatch):
     # OpenAI has no credit. That is a billing fact, not the provider's health,
     # and it must not end the request while another provider can answer.
+    monkeypatch.setenv("REQUEST_CLASS_PREFERENCES", '{"interactive": ["openai", "b"], "deferrable": ["openai", "b"]}')
+    get_settings.cache_clear()
     use_providers(monkeypatch, ["openai", "b"])
     mock.set_behavior("openai", error="quota_exceeded")
     response = make_client().post("/v1/chat/completions", json=GOOD_BODY, headers=GOOD_HEADERS)
